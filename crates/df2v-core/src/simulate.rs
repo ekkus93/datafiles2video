@@ -1,1 +1,1163 @@
-//! Local YouTube-like round trips and parameter sweeps (SPEC §11). TODO(M7).
+//! Local YouTube-like round trips and parameter sweeps (SPEC §11).
+//!
+//! [`simulate`] encodes a file, recompresses the video with each requested
+//! [`Profile`] (SPEC §11.2), decodes the result and reports statistics
+//! (SPEC §11.4). [`sweep`] repeats this over a grid of candidate settings and
+//! ranks the settings that survive every profile.
+//!
+//! Everything is written into temporary folders; the input is only read.
+//!
+//! # Profiles on non-1080p frames
+//! Profile numbers are defined for a 1920x1080 frame. For other frame sizes
+//! the bitrate scales with the pixel count (constant bits per pixel, with a
+//! floor of [`MIN_KBPS`]) and the scaled-down height scales with the frame
+//! height (`out_h = frame_h * scale_height / 1080`). A 640x640 test frame
+//! through `yt-720p` is therefore downscaled to 427x427.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::fec::BlockStatus;
+use crate::params::{CodecParams, QrEcc};
+use crate::pipeline::{DecodeOptions, DecodeStatus, Decoder, EncodeOptions, EncodeReport, encode};
+use crate::progress::{CancelToken, Event, ProgressSink};
+use crate::video::ffmpeg::{FfmpegConfig, probe_video, transcode};
+use crate::{Error, Result};
+
+/// Lowest bitrate a scaled profile will ask for, in kbit/s.
+pub const MIN_KBPS: u32 = 50;
+/// Frame size the profile bitrates are quoted for.
+const REF_PIXELS: f64 = 1920.0 * 1080.0;
+/// Frame height the `scale_height` values are quoted for.
+const REF_HEIGHT: f64 = 1080.0;
+
+// ---------------------------------------------------------------------------
+// Profiles (SPEC §11.2)
+// ---------------------------------------------------------------------------
+
+/// Video codec used by a transcode step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepCodec {
+    /// libx264, `-preset veryfast`.
+    H264,
+    /// libvpx-vp9, `-deadline realtime -cpu-used 8 -row-mt 1`.
+    Vp9,
+    /// libaom-av1, `-cpu-used 8` (slow).
+    Av1,
+}
+
+impl StepCodec {
+    fn extension(self) -> &'static str {
+        match self {
+            StepCodec::H264 => "mp4",
+            StepCodec::Vp9 | StepCodec::Av1 => "mkv",
+        }
+    }
+}
+
+/// One recompression step: one ffmpeg run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub codec: StepCodec,
+    /// Target bitrate in kbit/s for a 1080p frame (scaled with pixel count).
+    pub kbps: u32,
+    /// Scale the frame to this height (quoted for a 1080 line frame, scaled
+    /// with the real frame height) before encoding.
+    pub scale_height: Option<u32>,
+    /// Scale back to the original frame size after `scale_height`, before
+    /// encoding. When false the decoder sees the smaller frames.
+    pub scale_back: bool,
+    /// Change the frame rate (drops or repeats frames).
+    pub fps: Option<u32>,
+    /// Extra ffmpeg output arguments, appended last.
+    pub extra_args: Vec<String>,
+}
+
+impl Step {
+    fn new(codec: StepCodec, kbps: u32) -> Self {
+        Step {
+            codec,
+            kbps,
+            scale_height: None,
+            scale_back: false,
+            fps: None,
+            extra_args: Vec::new(),
+        }
+    }
+
+    /// ffmpeg output arguments for frames of `width`x`height`.
+    pub fn ffmpeg_args(&self, width: u32, height: u32) -> Vec<String> {
+        let kbps = scaled_kbps(self.kbps, width, height);
+        let mut filters: Vec<String> = Vec::new();
+        if let Some(fps) = self.fps {
+            filters.push(format!("fps={fps}"));
+        }
+        if let Some(target) = self.scale_height {
+            let h = even((f64::from(height) * f64::from(target) / REF_HEIGHT).round() as u32);
+            let w =
+                even((f64::from(width) * f64::from(h) / f64::from(height.max(1))).round() as u32);
+            filters.push(format!("scale={w}:{h}:flags=bicubic"));
+            if self.scale_back {
+                filters.push(format!("scale={width}:{height}:flags=bicubic"));
+            }
+        }
+        filters.push("format=yuv420p".into());
+
+        let mut a: Vec<String> = vec!["-vf".into(), filters.join(",")];
+        let s = |x: &str| x.to_string();
+        match self.codec {
+            StepCodec::H264 => a.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-g",
+                    "60",
+                    "-b:v",
+                    &format!("{kbps}k"),
+                    "-maxrate",
+                    &format!("{}k", kbps * 3 / 2),
+                    "-bufsize",
+                    &format!("{}k", kbps * 2),
+                ]
+                .map(s),
+            ),
+            StepCodec::Vp9 => a.extend(
+                [
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-deadline",
+                    "realtime",
+                    "-cpu-used",
+                    "8",
+                    "-row-mt",
+                    "1",
+                    "-g",
+                    "120",
+                    "-b:v",
+                    &format!("{kbps}k"),
+                ]
+                .map(s),
+            ),
+            StepCodec::Av1 => a.extend(
+                [
+                    "-c:v",
+                    "libaom-av1",
+                    "-cpu-used",
+                    "8",
+                    "-row-mt",
+                    "1",
+                    "-g",
+                    "120",
+                    "-b:v",
+                    &format!("{kbps}k"),
+                ]
+                .map(s),
+            ),
+        }
+        a.extend(["-an".to_string(), "-sn".to_string()]);
+        a.extend(self.extra_args.iter().cloned());
+        a
+    }
+}
+
+fn even(v: u32) -> u32 {
+    (v.max(2) + 1) & !1
+}
+
+/// Bitrate for a `width`x`height` frame given the 1080p `kbps`.
+fn scaled_kbps(kbps: u32, width: u32, height: u32) -> u32 {
+    let ratio = (f64::from(width) * f64::from(height)) / REF_PIXELS;
+    ((f64::from(kbps) * ratio).round() as u32).max(MIN_KBPS)
+}
+
+/// A named list of transcode steps, applied in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub description: String,
+    /// Empty means "no recompression".
+    pub steps: Vec<Step>,
+}
+
+/// The built-in profile table (SPEC §11.2). Edit here to add or tune a
+/// profile.
+///
+/// All bitrates are starting assumptions, to be calibrated against real
+/// uploads (SPEC §11.3, milestone M9).
+pub fn builtin_profiles() -> Vec<Profile> {
+    let p = |name: &str, description: &str, steps: Vec<Step>| Profile {
+        name: name.into(),
+        description: description.into(),
+        steps,
+    };
+    vec![
+        p(
+            "clean",
+            "No recompression; checks the pipeline itself.",
+            vec![],
+        ),
+        p(
+            "yt-1080p-avc",
+            "H.264 at about 4 Mbit/s, 1080p (assumed).",
+            vec![Step::new(StepCodec::H264, 4000)],
+        ),
+        p(
+            "yt-1080p-vp9",
+            "VP9 at about 2.5 Mbit/s, 1080p (assumed).",
+            vec![Step::new(StepCodec::Vp9, 2500)],
+        ),
+        p(
+            "yt-720p",
+            "Scale to 720p, VP9 at about 1.5 Mbit/s (assumed); the decoder sees 720p frames.",
+            vec![Step {
+                scale_height: Some(720),
+                ..Step::new(StepCodec::Vp9, 1500)
+            }],
+        ),
+        p(
+            "harsh",
+            "540p and back up, 30 to 25 fps, VP9 at about 0.8 Mbit/s (assumed).",
+            vec![Step {
+                scale_height: Some(540),
+                scale_back: true,
+                fps: Some(25),
+                ..Step::new(StepCodec::Vp9, 800)
+            }],
+        ),
+        p(
+            "yt-1080p-av1",
+            "AV1 at about 2 Mbit/s, 1080p (assumed). SLOW: libaom.",
+            vec![Step::new(StepCodec::Av1, 2000)],
+        ),
+    ]
+}
+
+/// Profile names and one-line descriptions, for help output.
+pub fn profile_list() -> Vec<(String, String)> {
+    builtin_profiles()
+        .into_iter()
+        .map(|p| (p.name, p.description))
+        .collect()
+}
+
+/// Look up a built-in profile by name.
+pub fn parse_profile(name: &str) -> Result<Profile> {
+    builtin_profiles()
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| {
+            let names: Vec<String> = builtin_profiles().into_iter().map(|p| p.name).collect();
+            Error::InvalidInput(format!(
+                "unknown profile '{name}' (known: {})",
+                names.join(", ")
+            ))
+        })
+}
+
+/// Profiles used when none are given: everything but the slow AV1 one.
+pub fn default_profile_names() -> Vec<String> {
+    ["clean", "yt-1080p-avc", "yt-1080p-vp9", "yt-720p", "harsh"]
+        .map(String::from)
+        .to_vec()
+}
+
+fn resolve_profiles(names: &[String], extra: &[Profile]) -> Result<Vec<Profile>> {
+    if names.is_empty() {
+        return Err(Error::InvalidInput("no profiles selected".into()));
+    }
+    names
+        .iter()
+        .map(|n| match extra.iter().find(|p| &p.name == n) {
+            Some(p) => Ok(p.clone()),
+            None => parse_profile(n),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Options and reports
+// ---------------------------------------------------------------------------
+
+/// Settings for [`simulate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulateOptions {
+    pub encode: EncodeOptions,
+    /// Profile names (built-in or from `extra_profiles`).
+    pub profiles: Vec<String>,
+    /// Custom profiles, looked up before the built-in table.
+    pub extra_profiles: Vec<Profile>,
+    /// Decoder threads; `None` = available parallelism.
+    pub decode_threads: Option<usize>,
+    /// Parent folder for the temporary work folder; `None` = system default.
+    pub temp_dir: Option<PathBuf>,
+}
+
+impl Default for SimulateOptions {
+    fn default() -> Self {
+        SimulateOptions {
+            encode: EncodeOptions::default(),
+            profiles: default_profile_names(),
+            extra_profiles: Vec::new(),
+            decode_threads: None,
+            temp_dir: None,
+        }
+    }
+}
+
+/// Statistics for one profile (SPEC §11.4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileResult {
+    pub profile: String,
+    /// The file was rebuilt and matches the input.
+    pub success: bool,
+    /// The rebuilt file's SHA-256 equals the input's. False when not rebuilt.
+    pub sha_match: bool,
+    pub manifest_found: bool,
+    /// Frame size the decoder saw (after the profile), if probed.
+    pub video_size: Option<(u32, u32)>,
+    pub frames_read: u64,
+    pub tiles_decoded: u64,
+    pub records_rejected: u64,
+    pub records_incompatible: u64,
+    pub records_duplicate: u64,
+    pub packets_unique: u64,
+    /// Packets in the set.
+    pub packets_total: u64,
+    /// Fraction of the set's packets never received, 0..=1.
+    pub packet_loss_rate: f64,
+    /// Per-block counts from the decoder. `received_unique` stops growing
+    /// once a block is rebuilt, so it is exact only for incomplete blocks.
+    pub blocks: Vec<BlockStatus>,
+    /// Smallest over blocks of (received - needed) / needed; negative when a
+    /// block lacks packets. `None` when the manifest was not found.
+    ///
+    /// Exact while some block is incomplete. When every block is rebuilt the
+    /// decoder no longer counts later packets per block, so this is the
+    /// whole-set estimate `(packets_unique - sum needed) / sum needed`
+    /// (`margin_is_estimate`).
+    pub recovery_margin: Option<f64>,
+    pub margin_is_estimate: bool,
+    /// File bytes per second of video.
+    pub payload_bytes_per_sec: f64,
+    /// Size of the encoded videos in bytes.
+    pub encoded_bytes: u64,
+    /// Size of the transcoded videos in bytes (equals `encoded_bytes` for
+    /// `clean`).
+    pub transcoded_bytes: u64,
+    pub transcode_secs: f64,
+    pub decode_secs: f64,
+    /// Why decoding failed, when it did (not an error of `simulate`).
+    pub failure: Option<String>,
+}
+
+/// Result of [`simulate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulateReport {
+    pub input_bytes: u64,
+    pub encode: EncodeReport,
+    pub encoded_bytes: u64,
+    pub encode_secs: f64,
+    pub profiles: Vec<ProfileResult>,
+}
+
+impl SimulateReport {
+    /// Every profile succeeded.
+    pub fn all_succeeded(&self) -> bool {
+        self.profiles.iter().all(|p| p.success)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// simulate
+// ---------------------------------------------------------------------------
+
+/// Encode `input`, recompress with each profile, decode, compare
+/// (SPEC §11.1). An incomplete decode is reported, not an error.
+pub fn simulate(
+    input: &Path,
+    opts: &SimulateOptions,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<SimulateReport> {
+    let profiles = resolve_profiles(&opts.profiles, &opts.extra_profiles)?;
+    let cfg = FfmpegConfig::discover(opts.encode.tools.ffmpeg.as_deref())?;
+    simulate_with(&cfg, input, opts, &opts.encode, &profiles, progress, cancel)
+}
+
+fn temp_folder(parent: Option<&Path>) -> Result<tempfile::TempDir> {
+    let mut b = tempfile::Builder::new();
+    let dir = match parent {
+        Some(p) => b.prefix("df2v-sim-").tempdir_in(p),
+        None => b.prefix("df2v-sim-").tempdir(),
+    };
+    dir.map_err(Error::from)
+}
+
+fn simulate_with(
+    cfg: &FfmpegConfig,
+    input: &Path,
+    opts: &SimulateOptions,
+    enc: &EncodeOptions,
+    profiles: &[Profile],
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<SimulateReport> {
+    cancel.check()?;
+    let work = temp_folder(opts.temp_dir.as_deref())?;
+    let enc_dir = work.path().join("encoded");
+    std::fs::create_dir(&enc_dir)?;
+    let enc_opts = EncodeOptions {
+        force: true,
+        ..enc.clone()
+    };
+
+    let t = Instant::now();
+    let report = encode(input, &enc_dir, &enc_opts, progress, cancel)?;
+    let encode_secs = t.elapsed().as_secs_f64();
+    let encoded_bytes = report.videos.iter().map(|v| file_len(&v.path)).sum();
+    let input_bytes = report.file.size;
+
+    let mut results = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        cancel.check()?;
+        results.push(run_profile(
+            cfg,
+            profile,
+            &report,
+            encoded_bytes,
+            work.path(),
+            opts,
+            progress,
+            cancel,
+        )?);
+    }
+    Ok(SimulateReport {
+        input_bytes,
+        encode: report,
+        encoded_bytes,
+        encode_secs,
+        profiles: results,
+    })
+}
+
+fn file_len(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_profile(
+    cfg: &FfmpegConfig,
+    profile: &Profile,
+    report: &EncodeReport,
+    encoded_bytes: u64,
+    work: &Path,
+    opts: &SimulateOptions,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<ProfileResult> {
+    let dec_dir = work.join(format!("decoded-{}", profile.name));
+    std::fs::create_dir_all(&dec_dir)?;
+    let mut decoder = Decoder::new(DecodeOptions {
+        out_dir: dec_dir.clone(),
+        threads: opts.decode_threads,
+        tools: opts.encode.tools.clone(),
+        force: true,
+        restore_metadata: false,
+        ..DecodeOptions::default()
+    })?;
+
+    // Transcode every video, then feed it to the decoder.
+    let mut transcode_secs = 0.0;
+    let mut decode_secs = 0.0;
+    let mut transcoded_bytes = 0;
+    let mut video_size = None;
+    let mut failure = None;
+    for video in &report.videos {
+        cancel.check()?;
+        let (path, temps, secs) = transcode_video(
+            cfg,
+            profile,
+            &video.path,
+            work,
+            video.index,
+            progress,
+            cancel,
+        )?;
+        transcode_secs += secs;
+        transcoded_bytes += file_len(&path);
+        if let Ok(info) = probe_video(cfg, &path) {
+            video_size = Some((info.width, info.height));
+        }
+        let t = Instant::now();
+        let added = decoder.add_video(&path, progress, cancel);
+        decode_secs += t.elapsed().as_secs_f64();
+        for tmp in temps {
+            let _ = std::fs::remove_file(tmp);
+        }
+        match added {
+            Ok(_) => {}
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(e @ (Error::FfmpegFailed { .. } | Error::FfmpegNotFound(_))) => return Err(e),
+            Err(e) => failure = Some(e.to_string()),
+        }
+    }
+
+    let status = decoder.status();
+    let mut sha_match = false;
+    if status.complete {
+        match decoder.finish(progress) {
+            Ok(dr) => sha_match = hash_file(&dr.path)? == report.file.sha256,
+            Err(e) => failure = Some(e.to_string()),
+        }
+    } else if failure.is_none() {
+        failure = Some(if status.manifest_found {
+            "not enough packets to rebuild every block".to_string()
+        } else {
+            "manifest not found".to_string()
+        });
+    }
+    let _ = std::fs::remove_dir_all(&dec_dir);
+
+    let (recovery_margin, margin_is_estimate) = margin(&status);
+    let success = status.complete && sha_match;
+    if success {
+        failure = None;
+    }
+    let packets_total = report.packets;
+    let packets_unique = status.stats.packets_unique;
+    let packet_loss_rate = if packets_total == 0 {
+        0.0
+    } else {
+        (1.0 - packets_unique as f64 / packets_total as f64).clamp(0.0, 1.0)
+    };
+    Ok(ProfileResult {
+        profile: profile.name.clone(),
+        success,
+        sha_match,
+        manifest_found: status.manifest_found,
+        video_size,
+        frames_read: status.stats.frames_read,
+        tiles_decoded: status.stats.tiles_decoded,
+        records_rejected: status.stats.records_rejected,
+        records_incompatible: status.stats.records_incompatible,
+        records_duplicate: status.stats.records_duplicate,
+        packets_unique,
+        packets_total,
+        packet_loss_rate,
+        blocks: status.fec.map(|f| f.blocks).unwrap_or_default(),
+        recovery_margin,
+        margin_is_estimate,
+        payload_bytes_per_sec: report.payload_bytes_per_sec,
+        encoded_bytes,
+        transcoded_bytes,
+        transcode_secs,
+        decode_secs,
+        failure,
+    })
+}
+
+/// Apply the profile's steps to one video. Returns the final path, the
+/// temporary files to delete after decoding, and the time taken.
+fn transcode_video(
+    cfg: &FfmpegConfig,
+    profile: &Profile,
+    video: &Path,
+    work: &Path,
+    index: u16,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<(PathBuf, Vec<PathBuf>, f64)> {
+    if profile.steps.is_empty() {
+        return Ok((video.to_path_buf(), Vec::new(), 0.0));
+    }
+    let info = probe_video(cfg, video)?;
+    let (mut w, mut h) = (info.width, info.height);
+    let mut current = video.to_path_buf();
+    let mut temps = Vec::new();
+    let t = Instant::now();
+    for (n, step) in profile.steps.iter().enumerate() {
+        let out = work.join(format!(
+            "{}-v{index}-s{n}.{}",
+            profile.name,
+            step.codec.extension()
+        ));
+        progress.event(Event::VideoStarted {
+            index: Some(index),
+            path: out.clone(),
+        });
+        let args = step.ffmpeg_args(w, h);
+        let res = transcode(cfg, &current, &out, &args, cancel);
+        temps.push(out.clone());
+        if let Err(e) = res {
+            for tmp in &temps {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(e);
+        }
+        if let Ok(i) = probe_video(cfg, &out) {
+            (w, h) = (i.width, i.height);
+        }
+        current = out;
+    }
+    Ok((current, temps, t.elapsed().as_secs_f64()))
+}
+
+fn hash_file(path: &Path) -> Result<[u8; 32]> {
+    let mut f = std::fs::File::open(path).map_err(|source| Error::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().into())
+}
+
+/// See [`ProfileResult::recovery_margin`].
+fn margin(status: &DecodeStatus) -> (Option<f64>, bool) {
+    let Some(fec) = &status.fec else {
+        return (None, false);
+    };
+    let rel = |got: f64, need: f64| (got - need) / need;
+    let incomplete = fec
+        .blocks
+        .iter()
+        .filter(|b| !b.complete && b.needed > 0)
+        .map(|b| rel(f64::from(b.received_unique), f64::from(b.needed)))
+        .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.min(v))));
+    if incomplete.is_some() {
+        return (incomplete, false);
+    }
+    let needed: f64 = fec.blocks.iter().map(|b| f64::from(b.needed)).sum();
+    if needed <= 0.0 {
+        return (None, false);
+    }
+    (Some(rel(status.stats.packets_unique as f64, needed)), true)
+}
+
+// ---------------------------------------------------------------------------
+// Sweep
+// ---------------------------------------------------------------------------
+
+/// Candidate QR values. An empty list keeps the base value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QrSweep {
+    pub version: Vec<u8>,
+    pub ecc: Vec<QrEcc>,
+    pub module_px: Vec<u32>,
+}
+
+/// Candidate grid values. An empty list keeps the base value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GridSweep {
+    pub block_px: Vec<u32>,
+    pub levels: Vec<u8>,
+    pub rs_parity: Vec<u8>,
+}
+
+/// Settings for [`sweep`] (SPEC §11.4 `--sweep`).
+///
+/// The base codec in `base.encode.codec` decides which list is used: `qr`
+/// when it is `Qr`, `grid` when it is `Grid`; the other is ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepOptions {
+    /// Everything not swept (frame size, fps, repair, profiles, ...).
+    pub base: SimulateOptions,
+    pub qr: QrSweep,
+    pub grid: GridSweep,
+    /// Candidate repeat counts; empty keeps the base value.
+    pub repeat: Vec<u32>,
+    /// Minimum recovery margin for a setting to be ranked.
+    pub min_margin: f64,
+    /// Refuse sweeps with more than this many (settings x profiles) runs.
+    pub max_runs: usize,
+}
+
+impl Default for SweepOptions {
+    fn default() -> Self {
+        SweepOptions {
+            base: SimulateOptions::default(),
+            qr: QrSweep::default(),
+            grid: GridSweep::default(),
+            repeat: Vec::new(),
+            min_margin: 0.1,
+            max_runs: 96,
+        }
+    }
+}
+
+/// One candidate setting of a sweep.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepSettings {
+    pub codec: CodecParams,
+    pub repeat: u32,
+}
+
+/// One (settings, profile) result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepRow {
+    pub settings: SweepSettings,
+    pub profile: String,
+    pub success: bool,
+    pub recovery_margin: Option<f64>,
+    pub packet_loss_rate: f64,
+    pub payload_bytes_per_sec: f64,
+    /// Why the run failed, including settings that could not be encoded.
+    pub failure: Option<String>,
+}
+
+/// A setting that passed every profile with enough margin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankedSettings {
+    /// 1 is best.
+    pub rank: usize,
+    pub settings: SweepSettings,
+    /// Worst margin over the profiles.
+    pub worst_margin: f64,
+    pub payload_bytes_per_sec: f64,
+}
+
+/// Result of [`sweep`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepReport {
+    pub profiles: Vec<String>,
+    pub rows: Vec<SweepRow>,
+    /// Highest payload throughput first.
+    pub ranked: Vec<RankedSettings>,
+}
+
+fn or_base<T: Clone>(list: &[T], base: T) -> Vec<T> {
+    if list.is_empty() {
+        vec![base]
+    } else {
+        list.to_vec()
+    }
+}
+
+/// The cartesian product of candidate settings for `opts`.
+pub fn sweep_candidates(opts: &SweepOptions) -> Vec<SweepSettings> {
+    let base = &opts.base.encode;
+    let repeats = or_base(&opts.repeat, base.layout.repeat);
+    let mut codecs = Vec::new();
+    match &base.codec {
+        CodecParams::Qr {
+            version,
+            ecc,
+            module_px,
+            quiet_zone,
+        } => {
+            for &v in &or_base(&opts.qr.version, *version) {
+                for &e in &or_base(&opts.qr.ecc, *ecc) {
+                    for &m in &or_base(&opts.qr.module_px, *module_px) {
+                        codecs.push(CodecParams::Qr {
+                            version: v,
+                            ecc: e,
+                            module_px: m,
+                            quiet_zone: *quiet_zone,
+                        });
+                    }
+                }
+            }
+        }
+        CodecParams::Grid {
+            block_px,
+            levels,
+            rs_parity,
+        } => {
+            for &b in &or_base(&opts.grid.block_px, *block_px) {
+                for &l in &or_base(&opts.grid.levels, *levels) {
+                    for &r in &or_base(&opts.grid.rs_parity, *rs_parity) {
+                        codecs.push(CodecParams::Grid {
+                            block_px: b,
+                            levels: l,
+                            rs_parity: r,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for codec in codecs {
+        for &repeat in &repeats {
+            out.push(SweepSettings {
+                codec: codec.clone(),
+                repeat,
+            });
+        }
+    }
+    out
+}
+
+/// Run [`simulate`] for every candidate setting and rank the survivors:
+/// settings that succeed on all profiles with margin >= `min_margin`, best
+/// payload throughput first. Settings that cannot be encoded (invalid
+/// parameters) produce failed rows instead of an error.
+pub fn sweep(
+    input: &Path,
+    opts: &SweepOptions,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<SweepReport> {
+    let profiles = resolve_profiles(&opts.base.profiles, &opts.base.extra_profiles)?;
+    let candidates = sweep_candidates(opts);
+    let runs = candidates.len() * profiles.len();
+    if runs > opts.max_runs {
+        return Err(Error::InvalidInput(format!(
+            "sweep has {} settings x {} profiles = {runs} runs, over the limit of {}",
+            candidates.len(),
+            profiles.len(),
+            opts.max_runs
+        )));
+    }
+    let cfg = FfmpegConfig::discover(opts.base.encode.tools.ffmpeg.as_deref())?;
+
+    let mut rows = Vec::new();
+    let mut ranked = Vec::new();
+    for (i, settings) in candidates.iter().enumerate() {
+        cancel.check()?;
+        progress.event(Event::Warning {
+            message: format!("sweep: settings {} of {}", i + 1, candidates.len()),
+        });
+        let mut enc = opts.base.encode.clone();
+        enc.codec = settings.codec.clone();
+        enc.layout.repeat = settings.repeat;
+        match simulate_with(&cfg, input, &opts.base, &enc, &profiles, progress, cancel) {
+            Ok(rep) => {
+                for r in &rep.profiles {
+                    rows.push(SweepRow {
+                        settings: settings.clone(),
+                        profile: r.profile.clone(),
+                        success: r.success,
+                        recovery_margin: r.recovery_margin,
+                        packet_loss_rate: r.packet_loss_rate,
+                        payload_bytes_per_sec: r.payload_bytes_per_sec,
+                        failure: r.failure.clone(),
+                    });
+                }
+                let worst = rep
+                    .profiles
+                    .iter()
+                    .map(|r| r.recovery_margin.unwrap_or(f64::NEG_INFINITY))
+                    .fold(f64::INFINITY, f64::min);
+                if rep.all_succeeded() && worst >= opts.min_margin {
+                    ranked.push(RankedSettings {
+                        rank: 0,
+                        settings: settings.clone(),
+                        worst_margin: worst,
+                        payload_bytes_per_sec: rep.encode.payload_bytes_per_sec,
+                    });
+                }
+            }
+            Err(e @ (Error::InvalidInput(_) | Error::Codec(_) | Error::Format(_))) => {
+                for p in &profiles {
+                    rows.push(SweepRow {
+                        settings: settings.clone(),
+                        profile: p.name.clone(),
+                        success: false,
+                        recovery_margin: None,
+                        packet_loss_rate: 1.0,
+                        payload_bytes_per_sec: 0.0,
+                        failure: Some(e.to_string()),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    ranked.sort_by(|a, b| {
+        b.payload_bytes_per_sec
+            .total_cmp(&a.payload_bytes_per_sec)
+            .then(b.worst_margin.total_cmp(&a.worst_margin))
+    });
+    for (i, r) in ranked.iter_mut().enumerate() {
+        r.rank = i + 1;
+    }
+    Ok(SweepReport {
+        profiles: profiles.into_iter().map(|p| p.name).collect(),
+        rows,
+        ranked,
+    })
+}
+
+/// Human-readable one-line summary of a codec setting (for tables).
+pub fn describe_settings(s: &SweepSettings) -> String {
+    let c = match &s.codec {
+        CodecParams::Qr {
+            version,
+            ecc,
+            module_px,
+            ..
+        } => format!("qr v{version} {ecc:?} m{module_px}"),
+        CodecParams::Grid {
+            block_px,
+            levels,
+            rs_parity,
+        } => format!("grid b{block_px} L{levels} rs{rs_parity}"),
+    };
+    format!("{c} x{}", s.repeat)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::LayoutParams;
+    use crate::progress::NoProgress;
+    use crate::video::ffmpeg::ffmpeg_available;
+
+    struct Rng(u64);
+    impl Rng {
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    self.0 as u8
+                })
+                .collect()
+        }
+    }
+
+    fn small_encode(codec: CodecParams) -> EncodeOptions {
+        EncodeOptions {
+            codec,
+            layout: LayoutParams {
+                width: 640,
+                height: 640,
+                fps: 30,
+                repeat: 1,
+                tiles: (0, 0),
+            },
+            repair_permille: 300,
+            lead_in_secs: 0.2,
+            manifest_interval_secs: 1.0,
+            lead_out_secs: 0.2,
+            ..EncodeOptions::default()
+        }
+    }
+
+    fn small_grid(block_px: u32) -> CodecParams {
+        CodecParams::Grid {
+            block_px,
+            levels: 2,
+            rs_parity: 32,
+        }
+    }
+
+    fn input_file(dir: &Path, n: usize) -> PathBuf {
+        let p = dir.join("sim.bin");
+        std::fs::write(&p, Rng(7).bytes(n)).unwrap();
+        p
+    }
+
+    fn sim(profiles: &[&str], codec: CodecParams, extra: Vec<Profile>) -> SimulateReport {
+        let dir = tempfile::tempdir().unwrap();
+        let input = input_file(dir.path(), 6_000);
+        let opts = SimulateOptions {
+            encode: small_encode(codec),
+            profiles: profiles.iter().map(|s| s.to_string()).collect(),
+            extra_profiles: extra,
+            decode_threads: Some(4),
+            temp_dir: Some(dir.path().to_path_buf()),
+        };
+        simulate(&input, &opts, &NoProgress, &CancelToken::new()).unwrap()
+    }
+
+    #[test]
+    fn profile_table_is_sane() {
+        let all = builtin_profiles();
+        let mut names: Vec<_> = all.iter().map(|p| p.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), all.len());
+        for p in &all {
+            assert_eq!(&parse_profile(&p.name).unwrap(), p);
+            assert!(!p.description.is_empty());
+        }
+        for n in default_profile_names() {
+            parse_profile(&n).unwrap();
+        }
+        assert!(parse_profile("nope").is_err());
+        assert_eq!(profile_list().len(), all.len());
+    }
+
+    #[test]
+    fn step_args_scale_with_frame_size() {
+        let step = Step {
+            scale_height: Some(720),
+            scale_back: true,
+            fps: Some(25),
+            ..Step::new(StepCodec::Vp9, 1500)
+        };
+        let a = step.ffmpeg_args(1920, 1080).join(" ");
+        assert!(
+            a.contains("fps=25,scale=1280:720:flags=bicubic,scale=1920:1080"),
+            "{a}"
+        );
+        assert!(a.contains("-b:v 1500k"), "{a}");
+        let a = step.ffmpeg_args(640, 640).join(" ");
+        assert!(a.contains("scale=428:428"), "{a}");
+        assert!(a.contains("-b:v 296k"), "{a}");
+        assert_eq!(scaled_kbps(1, 16, 16), MIN_KBPS);
+    }
+
+    #[test]
+    fn sweep_refuses_huge_products() {
+        let opts = SweepOptions {
+            grid: GridSweep {
+                block_px: (3..13).collect(),
+                levels: vec![2, 4],
+                rs_parity: vec![16, 32, 64],
+            },
+            base: SimulateOptions {
+                encode: EncodeOptions {
+                    codec: CodecParams::default_grid(),
+                    ..EncodeOptions::default()
+                },
+                ..SimulateOptions::default()
+            },
+            ..SweepOptions::default()
+        };
+        assert_eq!(sweep_candidates(&opts).len(), 60);
+        let err = sweep(Path::new("x"), &opts, &NoProgress, &CancelToken::new());
+        // Without ffmpeg the size check still comes first.
+        assert!(matches!(err, Err(Error::InvalidInput(_))), "{err:?}");
+    }
+
+    #[test]
+    fn options_round_trip_json() {
+        let o = SweepOptions::default();
+        let j = serde_json::to_string(&o).unwrap();
+        assert_eq!(serde_json::from_str::<SweepOptions>(&j).unwrap(), o);
+    }
+
+    #[test]
+    fn clean_and_avc_succeed() {
+        if ffmpeg_available().is_none() {
+            return;
+        }
+        let rep = sim(&["clean", "yt-1080p-avc"], small_grid(8), vec![]);
+        for r in &rep.profiles {
+            assert!(r.success && r.sha_match, "{r:?}");
+            assert!(r.recovery_margin.unwrap() >= 0.0, "{r:?}");
+            assert!(r.packet_loss_rate < 1.0);
+            assert!(r.records_rejected < r.tiles_decoded);
+        }
+        assert_eq!(rep.profiles[0].transcoded_bytes, rep.encoded_bytes);
+        assert!(rep.profiles[1].video_size == Some((640, 640)));
+        serde_json::to_string(&rep).unwrap();
+    }
+
+    #[test]
+    fn destructive_profile_reports_failure_not_error() {
+        if ffmpeg_available().is_none() {
+            return;
+        }
+        let awful = Profile {
+            name: "awful".into(),
+            description: "tiny and tiny".into(),
+            steps: vec![Step {
+                scale_height: Some(60),
+                scale_back: true,
+                ..Step::new(StepCodec::H264, 5)
+            }],
+        };
+        let rep = sim(&["awful"], small_grid(4), vec![awful]);
+        let r = &rep.profiles[0];
+        assert!(!r.success, "{r:?}");
+        assert!(r.failure.is_some());
+        assert!(r.packet_loss_rate > 0.0);
+    }
+
+    #[test]
+    fn two_by_two_sweep_ranks() {
+        if ffmpeg_available().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let input = input_file(dir.path(), 4_000);
+        let opts = SweepOptions {
+            base: SimulateOptions {
+                encode: small_encode(small_grid(8)),
+                profiles: vec!["yt-1080p-avc".into()],
+                decode_threads: Some(4),
+                temp_dir: Some(dir.path().to_path_buf()),
+                ..SimulateOptions::default()
+            },
+            grid: GridSweep {
+                block_px: vec![8, 10],
+                levels: vec![2],
+                rs_parity: vec![32, 64],
+            },
+            min_margin: 0.0,
+            ..SweepOptions::default()
+        };
+        let rep = sweep(&input, &opts, &NoProgress, &CancelToken::new()).unwrap();
+        assert_eq!(rep.rows.len(), 4);
+        assert!(!rep.ranked.is_empty(), "{rep:?}");
+        assert!(
+            rep.ranked
+                .windows(2)
+                .all(|w| w[0].payload_bytes_per_sec >= w[1].payload_bytes_per_sec)
+        );
+        assert_eq!(rep.ranked[0].rank, 1);
+    }
+
+    #[test]
+    fn cancelled_before_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = input_file(dir.path(), 1000);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let opts = SimulateOptions {
+            temp_dir: Some(dir.path().to_path_buf()),
+            ..SimulateOptions::default()
+        };
+        // Either ffmpeg is missing or the run is cancelled; never a success.
+        assert!(simulate(&input, &opts, &NoProgress, &cancel).is_err());
+    }
+
+    /// Real 1080p run on a file given by `DF2V_SIM_INPUT` (SPEC §11).
+    #[test]
+    #[ignore = "slow: full 1080p simulation"]
+    fn real_1080p_default_grid() {
+        if ffmpeg_available().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let input = input_file(dir.path(), 300_000);
+        let opts = SimulateOptions {
+            encode: EncodeOptions {
+                codec: CodecParams::default_grid(),
+                ..EncodeOptions::default()
+            },
+            temp_dir: Some(dir.path().to_path_buf()),
+            ..SimulateOptions::default()
+        };
+        let rep = simulate(&input, &opts, &NoProgress, &CancelToken::new()).unwrap();
+        for r in &rep.profiles {
+            eprintln!(
+                "{}: success={} margin={:?}",
+                r.profile, r.success, r.recovery_margin
+            );
+        }
+        assert!(rep.profiles[0].success);
+    }
+}
