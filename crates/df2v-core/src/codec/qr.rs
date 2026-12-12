@@ -12,6 +12,36 @@ use super::FrameCodec;
 use crate::params::{CodecParams, QrEcc};
 use crate::{Error, Result};
 
+#[cfg(not(any(feature = "rxing", feature = "rqrr")))]
+compile_error!("df2v-core needs at least one QR reader feature: `rxing` or `rqrr`");
+
+/// Which QR reader `detect` uses (SPEC §8.2). This is a decode-side choice
+/// and is not recorded in the manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QrDecoder {
+    /// rxing only: fast and robust (see `docs/notes/qr-decoder-eval.md`).
+    #[cfg(feature = "rxing")]
+    Rxing,
+    /// rqrr only, with extra thresholding and blank-and-retry rounds.
+    #[cfg(feature = "rqrr")]
+    Rqrr,
+    /// rxing first; rqrr only when rxing finds fewer codes than expected
+    /// (see [`QrCodec::with_expected_tiles`]), merging the results.
+    #[cfg(all(feature = "rxing", feature = "rqrr"))]
+    RxingWithFallback,
+}
+
+impl Default for QrDecoder {
+    fn default() -> Self {
+        #[cfg(all(feature = "rxing", feature = "rqrr"))]
+        return QrDecoder::RxingWithFallback;
+        #[cfg(all(feature = "rxing", not(feature = "rqrr")))]
+        return QrDecoder::Rxing;
+        #[cfg(all(feature = "rqrr", not(feature = "rxing")))]
+        return QrDecoder::Rqrr;
+    }
+}
+
 /// Frame codec that draws one QR code per tile (SPEC §8.2).
 #[derive(Debug, Clone)]
 pub struct QrCodec {
@@ -20,6 +50,8 @@ pub struct QrCodec {
     module_px: u32,
     quiet_zone: u32,
     capacity: usize,
+    decoder: QrDecoder,
+    expected_tiles: Option<usize>,
 }
 
 impl QrCodec {
@@ -52,7 +84,27 @@ impl QrCodec {
             module_px,
             quiet_zone,
             capacity,
+            decoder: QrDecoder::default(),
+            expected_tiles: None,
         })
+    }
+
+    /// Choose the QR reader used by `detect`.
+    pub fn with_decoder(mut self, decoder: QrDecoder) -> Self {
+        self.decoder = decoder;
+        self
+    }
+
+    /// Tell `detect` how many codes a frame normally holds (the layout's slot
+    /// count). With [`QrDecoder::RxingWithFallback`], rqrr runs only when rxing
+    /// finds fewer than this; without it, only when rxing finds none.
+    pub fn with_expected_tiles(mut self, n: usize) -> Self {
+        self.expected_tiles = Some(n);
+        self
+    }
+
+    pub fn decoder(&self) -> QrDecoder {
+        self.decoder
     }
 }
 
@@ -136,12 +188,64 @@ impl FrameCodec for QrCodec {
     }
 
     fn detect(&self, frame: &GrayImage) -> Vec<Vec<u8>> {
-        decode_all(frame)
+        if frame.width() == 0 || frame.height() == 0 {
+            return Vec::new();
+        }
+        match self.decoder {
+            #[cfg(feature = "rxing")]
+            QrDecoder::Rxing => rxing_detect(frame),
+            #[cfg(feature = "rqrr")]
+            QrDecoder::Rqrr => decode_all(frame),
+            #[cfg(all(feature = "rxing", feature = "rqrr"))]
+            QrDecoder::RxingWithFallback => {
+                let mut found = rxing_detect(frame);
+                let wanted = self.expected_tiles.unwrap_or(1);
+                if found.len() < wanted {
+                    for p in decode_all(frame) {
+                        if !found.contains(&p) {
+                            found.push(p);
+                        }
+                    }
+                }
+                found
+            }
+        }
     }
+}
+
+/// Find and decode every QR code in `frame` with rxing, keeping raw bytes.
+///
+/// `getText()` is a lossy text decode, but `getRawBytes()` returns the exact
+/// byte-mode payload. Duplicates are removed. Failures yield an empty list.
+#[cfg(feature = "rxing")]
+fn rxing_detect(frame: &GrayImage) -> Vec<Vec<u8>> {
+    use rxing::{BarcodeFormat, DecodeHints};
+    let mut hints = DecodeHints {
+        PossibleFormats: Some(std::collections::HashSet::from([BarcodeFormat::QR_CODE])),
+        TryHarder: Some(true),
+        ..Default::default()
+    };
+    let Ok(results) = rxing::helpers::detect_multiple_in_luma_with_hints(
+        frame.as_raw().clone(),
+        frame.width(),
+        frame.height(),
+        &mut hints,
+    ) else {
+        return Vec::new();
+    };
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    for r in &results {
+        let bytes = r.getRawBytes().to_vec();
+        if !found.contains(&bytes) {
+            found.push(bytes);
+        }
+    }
+    found
 }
 
 /// Decode every grid rqrr locates; returns payloads with their bounding boxes
 /// (x0, y0, x1, y1). Failures are dropped silently.
+#[cfg(feature = "rqrr")]
 macro_rules! decode_grids {
     ($prepared:expr) => {
         $prepared
@@ -165,6 +269,7 @@ macro_rules! decode_grids {
 }
 
 /// Upper bound on blank-and-retry rounds per stage in [`decode_all`].
+#[cfg(feature = "rqrr")]
 const MAX_ROUNDS: usize = 8;
 
 /// Find and decode every QR code in `frame` with rqrr, keeping raw bytes.
@@ -176,6 +281,7 @@ const MAX_ROUNDS: usize = 8;
 /// Decoded tiles are painted white and the search repeats, because rqrr can
 /// mis-group finder patterns of neighbouring tiles; a stage ends when a round
 /// finds nothing new. See `docs/notes/qr-decoder-eval.md`.
+#[cfg(feature = "rqrr")]
 fn decode_all(frame: &GrayImage) -> Vec<Vec<u8>> {
     let mut found: Vec<Vec<u8>> = Vec::new();
     if frame.width() == 0 || frame.height() == 0 {
@@ -190,6 +296,7 @@ fn decode_all(frame: &GrayImage) -> Vec<Vec<u8>> {
 
 /// Repeat detection on `img`, whitening each decoded tile, until a round finds
 /// nothing new. New payloads are appended to `found`.
+#[cfg(feature = "rqrr")]
 fn search_rounds(img: &mut GrayImage, found: &mut Vec<Vec<u8>>) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     for _ in 0..MAX_ROUNDS {
@@ -224,6 +331,7 @@ fn search_rounds(img: &mut GrayImage, found: &mut Vec<Vec<u8>>) {
 }
 
 /// Global Otsu threshold: pixels `<=` the result are treated as dark.
+#[cfg(feature = "rqrr")]
 fn otsu(frame: &GrayImage) -> u8 {
     let mut hist = [0u64; 256];
     for p in frame.pixels() {
@@ -569,33 +677,10 @@ mod tests {
     }
 
     /// rqrr vs rxing comparison (SPEC §17 Q2); see docs/notes/qr-decoder-eval.md.
-    #[cfg(feature = "rxing")]
+    #[cfg(all(feature = "rxing", feature = "rqrr"))]
     mod rxing_eval {
         use super::*;
-        use rxing::{BarcodeFormat, DecodeHints};
-        use std::collections::HashSet;
         use std::time::{Duration, Instant};
-
-        /// Decode all QR codes in `frame` with rxing. `getText()` is a lossy
-        /// text decode and BYTE_SEGMENTS metadata is absent for QR results
-        /// here, but `getRawBytes()` returns the byte-mode payload.
-        fn rxing_detect(frame: &GrayImage) -> Vec<Vec<u8>> {
-            let mut hints = DecodeHints {
-                PossibleFormats: Some(HashSet::from([BarcodeFormat::QR_CODE])),
-                TryHarder: Some(true),
-                ..Default::default()
-            };
-            let results = match rxing::helpers::detect_multiple_in_luma_with_hints(
-                frame.as_raw().clone(),
-                frame.width(),
-                frame.height(),
-                &mut hints,
-            ) {
-                Ok(r) => r,
-                Err(_) => return Vec::new(),
-            };
-            results.iter().map(|r| r.getRawBytes().to_vec()).collect()
-        }
 
         /// Plain rqrr: only its built-in adaptive binarisation, no extras.
         fn rqrr_plain(frame: &GrayImage) -> Vec<Vec<u8>> {

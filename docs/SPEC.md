@@ -367,9 +367,13 @@ number.
 ### 8.2 `QrCodec` (v1)
 
 - **Making images:** the `qrcode` crate, in byte mode.
-- **Reading images:** the `rqrr` crate, which can find several QR codes in one
-  picture. Evaluate `rxing` as an alternative if `rqrr` proves weak against
-  compression damage (TODO item).
+- **Reading images:** `rxing` is the main reader: it was more robust and
+  about 15–25× faster than `rqrr` on damaged frames
+  (`docs/notes/qr-decoder-eval.md`). `rqrr`, with extra thresholding and
+  blank-and-retry rounds, is the fallback. Both are Cargo features, on by
+  default. The default reader, `RxingWithFallback`, runs `rqrr` only when
+  `rxing` finds fewer codes than the layout's slot count. The reader is a
+  decode-side choice and isn't recorded in the manifest.
 - **Settings:**
   - `version`: 1–40 (default 40)
   - `ecc`: L / M / Q / H (default M)
@@ -695,7 +699,7 @@ detection; several files in one set.
 
 | Purpose | Crate |
 |---|---|
-| QR generation / detection | `qrcode`, `rqrr` (evaluate `rxing`) |
+| QR generation / detection | `qrcode`, `rxing` (main), `rqrr` (fallback) |
 | Images | `image` |
 | FEC | `raptorq` |
 | Reed-Solomon (GridCodec) | `reed-solomon` or similar, chosen at that milestone |
@@ -713,7 +717,9 @@ detection; several files in one set.
 1. Are the starting QR defaults (version 40, ECC M, 5 px, 2 tiles) the best
    choice after testing? Bigger or smaller versions with more tiles might do
    better.
-2. Is `rqrr` robust enough against compression damage, or is `rxing` needed?
+2. ~~Is `rqrr` robust enough, or is `rxing` needed?~~ Resolved: `rxing` is
+   the main reader, `rqrr` the fallback (§8.2). Re-check on real YouTube
+   video in M9.
 3. What are YouTube's actual bitrates and processing for these videos at 1080p
    and 4K? (Answered by §11.3.)
 4. Should the encoder choose the repair ratio automatically from simulation

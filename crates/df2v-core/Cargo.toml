@@ -13,7 +13,7 @@ postcard = { version = "1.1.3", features = ["use-std"] }
 qrcode = "0.15.0"
 raptorq = "2.0.2"
 rayon = "1.12.0"
-rqrr = "0.10.1"
+rqrr = { version = "0.10.1", optional = true }
 rxing = { version = "0.9.4", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -24,8 +24,11 @@ thiserror = "2.0.21"
 workspace = true
 
 [features]
-# Alternative QR decoder, for evaluation against rqrr (TODO M3).
+default = ["rxing", "rqrr"]
+# QR readers (SPEC §8.2): rxing is the main one; rqrr is the fallback.
+# At least one must be enabled.
 rxing = ["dep:rxing"]
+rqrr = ["dep:rqrr"]
 
 [dev-dependencies]
 proptest = "1.11.0"
