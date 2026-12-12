@@ -6,16 +6,16 @@ Milestones are in order; each one should end with passing tests.
 ---
 
 ## M0: Project setup
-- [ ] Turn the repo into a Cargo workspace with `crates/df2v-core` (library) and `crates/df2v-cli` (binary `df2v`) (§3.1)
-- [ ] Shared workspace settings: edition, license `Apache-2.0`, version, lint settings
-- [ ] `rust-toolchain.toml` (stable) and `rustfmt.toml`
-- [ ] `.gitignore` for `target/` and generated videos
-- [ ] CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` (§15)
+- [x] Turn the repo into a Cargo workspace with `crates/df2v-core` (library) and `crates/df2v-cli` (binary `df2v`) (§3.1)
+- [x] Shared workspace settings: edition, license `Apache-2.0`, version, lint settings
+- [x] `rust-toolchain.toml` (stable) and `rustfmt.toml`
+- [x] `.gitignore` for `target/` and generated videos
+- [x] CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` (§15)
 - [ ] Update README: what the project is, ffmpeg requirement, YouTube terms-of-service caveat (§1.3)
 
 ## M1: Core foundations
-- [ ] `error` module: core `Error` enum with `thiserror` (§12.4)
-- [ ] `progress` module: `Stage`, `Event` (serde), `ProgressSink`, a no-op sink, `CancelToken` (§12.3)
+- [x] `error` module: core `Error` enum with `thiserror` (§12.4)
+- [x] `progress` module: `Stage`, `Event` (serde), `ProgressSink`, a no-op sink, `CancelToken` (§12.3)
 - [ ] `container` module: build and parse frame records, CRC32, validation rules (§5, §5.2)
   - [ ] Tests: round trip; rejects a flipped bit, wrong magic, wrong version, wrong length
 - [ ] `set_id` calculation (§5.1)
