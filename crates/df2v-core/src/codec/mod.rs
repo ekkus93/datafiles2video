@@ -6,6 +6,7 @@ use image::GrayImage;
 use crate::Result;
 use crate::params::CodecParams;
 
+pub mod grid;
 pub mod qr;
 
 pub trait FrameCodec: Send + Sync {
