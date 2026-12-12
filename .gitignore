@@ -28,3 +28,6 @@ rustc-ice-*.txt
 *.mkv
 *.webm
 /out/
+
+# Claude Code agent worktrees
+/.claude/worktrees/
