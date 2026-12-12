@@ -29,9 +29,14 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
     /// File name only; clean with `sanitize::sanitize_file_name` before use.
-    pub name: String,
+    /// `None` when encoded with `--no-name` (SPEC §6.5).
+    pub name: Option<String>,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// Last-modified time, seconds since the Unix epoch (may be negative).
+    pub modified_unix: Option<i64>,
+    /// Unix permission bits, masked to `0o777`; `None` on other platforms.
+    pub unix_mode: Option<u32>,
 }
 
 /// Packet range carried by one video (SPEC §6.1).
@@ -214,9 +219,11 @@ mod tests {
             set_id: [9; 8],
             created_unix: 1_700_000_000,
             file: FileInfo {
-                name: "data.bin".into(),
+                name: Some("data.bin".into()),
                 size: 123_456_789,
                 sha256: [0xAB; 32],
+                modified_unix: Some(1_699_999_000),
+                unix_mode: Some(0o644),
             },
             codec: CodecParams::default(),
             layout: LayoutParams::default(),
@@ -241,6 +248,15 @@ mod tests {
     #[test]
     fn round_trip() {
         let m = sample(3);
+        assert_eq!(Manifest::from_bytes(&m.to_bytes().unwrap()).unwrap(), m);
+    }
+
+    #[test]
+    fn round_trip_without_name_or_metadata() {
+        let mut m = sample(1);
+        m.file.name = None;
+        m.file.modified_unix = None;
+        m.file.unix_mode = None;
         assert_eq!(Manifest::from_bytes(&m.to_bytes().unwrap()).unwrap(), m);
     }
 

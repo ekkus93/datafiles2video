@@ -16,12 +16,13 @@ Milestones are in order; each one should end with passing tests.
 ## M1: Core foundations
 - [x] `error` module: core `Error` enum with `thiserror` (§12.4)
 - [x] `progress` module: `Stage`, `Event` (serde), `ProgressSink`, a no-op sink, `CancelToken` (§12.3)
-- [ ] `container` module: build and parse frame records, CRC32, validation rules (§5, §5.2)
-  - [ ] Tests: round trip; rejects a flipped bit, wrong magic, wrong version, wrong length
-- [ ] `set_id` calculation (§5.1)
-- [ ] `manifest` module: structs, postcard serialization, split into parts and reassemble (§6.1–6.3)
-  - [ ] Tests: round trip; reassembly with parts out of order, duplicated, or missing
-- [ ] File-name cleaning helper (§13.4) and tests
+- [x] `container` module: build and parse frame records, CRC32, validation rules (§5, §5.2)
+  - [x] Tests: round trip; rejects a flipped bit, wrong magic, wrong version, wrong length
+- [x] `set_id` calculation (§5.1)
+- [x] `manifest` module: structs, postcard serialization, split into parts and reassemble (§6.1–6.3)
+  - [x] Tests: round trip; reassembly with parts out of order, duplicated, or missing
+- [x] File-name cleaning helper (§13.4) and tests
+- [x] `FileInfo` metadata: optional name, modified time, Unix mode (§6.1, §6.5)
 
 ## M2: FEC layer
 - [ ] `fec` module wrapping `raptorq` (§7)
@@ -55,6 +56,8 @@ Milestones are in order; each one should end with passing tests.
 - [ ] Parallel detection with a bounded queue (§10.3)
 - [ ] Discard repeated frame records by sequence number (§9.2)
 - [ ] Write to a temporary file, check SHA-256, then rename; `--force` rule (§13.4)
+- [ ] Record modified time and Unix mode on encode; restore on decode unless `--no-restore-metadata` (§6.5)
+- [ ] `--no-name`: omit name/metadata from the manifest, generic video and output names (§6.5)
 - [ ] `inspect` (§12.1)
 - [ ] Integration test: encode → decode through ffmpeg with no recompression
 
@@ -75,7 +78,7 @@ Milestones are in order; each one should end with passing tests.
 - [ ] Run sweeps; choose QR defaults; update §8.2 with the results (§17 Q1)
 
 ## M8: Multiple videos and resuming
-- [ ] Split into videos by `--max-duration` / `--max-size`; `VideoPlan` in the manifest (§9.4)
+- [ ] Split into videos by `--max-duration` / `--max-size` / `--videos N`, evenly sized parts; `VideoPlan` in the manifest (§9.4)
 - [ ] Output file naming (§9.4)
 - [ ] Work directory: save manifest and received packets; `Decoder::open_work_dir` (§12.2)
 - [ ] `df2v status --work-dir` (§13.1)

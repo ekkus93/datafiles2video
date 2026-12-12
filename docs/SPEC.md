@@ -222,9 +222,11 @@ struct Manifest {
 }
 
 struct FileInfo {
-    name: String,                 // file name only; no directory parts
+    name: Option<String>,         // file name only; None with --no-name (§6.5)
     size: u64,
     sha256: [u8; 32],
+    modified_unix: Option<i64>,   // last-modified time, seconds since epoch
+    unix_mode: Option<u32>,       // permission bits & 0o777; None off Unix
 }
 
 struct FecParams {
@@ -274,6 +276,21 @@ back together once it has every part index from `0 .. part_count`.
 
 Every video carries the full manifest, so any one video tells the decoder about
 the whole set.
+
+### 6.5 File metadata and privacy
+
+- The encoder records the file's last-modified time and, on Unix, its
+  permission bits (masked to `0o777`; setuid, setgid and sticky bits are never
+  stored). `decode` restores both by default; `--no-restore-metadata` skips it.
+  Permissions are restored only on Unix.
+- The manifest is not encrypted: anyone who decodes a video can read it.
+  `encode --no-name` hides the original name:
+  - `FileInfo.name` is `None`, and `modified_unix` / `unix_mode` are not stored.
+  - Video file names use `df2v-<set_id as 16 hex digits>` instead of the
+    file's stem (§9.4), so the name doesn't leak through the uploads either.
+  - On decode without `-o`, the output is named `df2v-<set_id hex>.bin`.
+- The file size and SHA-256 are always stored; they're needed for
+  verification.
 
 ---
 
@@ -417,8 +434,20 @@ Default 30 fps. Options: 24, 25, 30, 50, 60.
   an estimate from the bitrate).
 - Packets are split by sequence number into continuous ranges, one range per
   video, so each video's share of each source block is about equal (§7.4).
+- Duration and size are converted into a packet budget per video (frames ×
+  tiles ÷ repeat, minus lead-in, periodic manifest and lead-out frames). The
+  number of videos is the smallest N that keeps every video within both
+  limits; packets are then divided as evenly as possible, so the parts have
+  about equal length rather than N−1 full parts and one short one.
+- `--videos N` forces exactly N parts instead (mutually exclusive with the
+  limits above). The defaults apply only when none of these is given.
+- `--max-size` accepts units (`500M`, `2G`); `--max-duration` accepts `90s`,
+  `45m`, `1h30m`. The size check uses an estimated bitrate, so it is
+  approximate; the encode report gives actual sizes.
 - Output file names: `<stem>.df2v.<kk>of<NN>.mp4`, e.g.
-  `report.df2v.01of03.mp4`. A single video is named `<stem>.df2v.mp4`.
+  `report.df2v.01of03.mp4`, with `kk`/`NN` zero-padded to the width of N
+  (at least 2 digits). A single video is named `<stem>.df2v.mp4`. With
+  `--no-name`, `<stem>` is `df2v-<set_id hex>` (§6.5).
 - The decoder **does not** rely on file names. Everything comes from the
   content.
 
@@ -583,10 +612,12 @@ A `thiserror` enum in the core, including: `Io`, `FfmpegNotFound`,
 df2v encode <FILE> [-o DIR] [--codec qr|grid] [--resolution 1080p|2160p]
                    [--fps N] [--repeat N] [--repair PCT]
                    [--survive-lost-videos K] [--max-duration DUR] [--max-size SIZE]
+                   [--videos N] [--no-name]
                    [--qr-version N] [--qr-ecc L|M|Q|H] [--module-px N]
                    [--crf N] [--preset NAME]
 
 df2v decode <VIDEO>... [-o FILE] [--work-dir DIR] [--stats] [--force]
+                       [--no-restore-metadata]
 
 df2v status --work-dir DIR
 
@@ -621,6 +652,9 @@ df2v simulate <FILE> [--profile NAME]... [--sweep] [encode options]
 - It never overwrites an existing file without `--force`.
 - The file name from the manifest is cleaned: directory parts and characters
   not allowed in file names are removed.
+- Without `-o`, the output goes in the current folder under the cleaned
+  manifest name, or `df2v-<set_id hex>.bin` if the name was withheld (§6.5).
+- Modified time and permissions are restored after the rename (§6.5).
 
 ---
 
