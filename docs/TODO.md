@@ -1,0 +1,109 @@
+# df2v TODO
+
+Work plan for [SPEC.md](SPEC.md). Section numbers (§) refer to the spec.
+Milestones are in order; each one should end with passing tests.
+
+---
+
+## M0: Project setup
+- [ ] Turn the repo into a Cargo workspace with `crates/df2v-core` (library) and `crates/df2v-cli` (binary `df2v`) (§3.1)
+- [ ] Shared workspace settings: edition, license `Apache-2.0`, version, lint settings
+- [ ] `rust-toolchain.toml` (stable) and `rustfmt.toml`
+- [ ] `.gitignore` for `target/` and generated videos
+- [ ] CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` (§15)
+- [ ] Update README: what the project is, ffmpeg requirement, YouTube terms-of-service caveat (§1.3)
+
+## M1: Core foundations
+- [ ] `error` module: core `Error` enum with `thiserror` (§12.4)
+- [ ] `progress` module: `Stage`, `Event` (serde), `ProgressSink`, a no-op sink, `CancelToken` (§12.3)
+- [ ] `container` module: build and parse frame records, CRC32, validation rules (§5, §5.2)
+  - [ ] Tests: round trip; rejects a flipped bit, wrong magic, wrong version, wrong length
+- [ ] `set_id` calculation (§5.1)
+- [ ] `manifest` module: structs, postcard serialization, split into parts and reassemble (§6.1–6.3)
+  - [ ] Tests: round trip; reassembly with parts out of order, duplicated, or missing
+- [ ] File-name cleaning helper (§13.4) and tests
+
+## M2: FEC layer
+- [ ] `fec` module wrapping `raptorq` (§7)
+  - [ ] Plan source blocks from file size, symbol size, and largest block size (§7.6)
+  - [ ] Make source and repair packets, one block at a time
+  - [ ] Transmission order: round-robin across blocks, repair symbols spread evenly (§7.4)
+  - [ ] Per-block decoders that report received and needed counts
+- [ ] `--survive-lost-videos` repair calculation (§7.5)
+- [ ] Tests: random loss below the limit rebuilds; heavy loss reports "incomplete" rather than failing badly; property tests with `proptest`
+
+## M3: QR codec
+- [ ] `FrameCodec` trait (§8.1)
+- [ ] `QrCodec` rendering with `qrcode` (byte mode, version, ECC, module size, quiet zone) (§8.2)
+- [ ] `QrCodec` detection with `rqrr`, several codes per picture
+- [ ] `tile_capacity` table for each version and ECC level
+- [ ] Tests: clean round trip; blur, JPEG compression, scaling, noise (§15)
+- [ ] Compare `rqrr` and `rxing` on damaged images; write down the result (§17 Q2)
+
+## M4: Layout and video I/O
+- [ ] `layout` module: arrange tiles in a frame, white background, margins (§9.1)
+- [ ] `video` module traits `VideoWriter` / `VideoReader` (§10.4) and an in-memory version for tests
+- [ ] Find ffmpeg and ffprobe, check the version, `--ffmpeg` / `DF2V_FFMPEG` (§10.1)
+- [ ] ffmpeg writer: raw gray frames to stdin, H.264 settings (§10.2)
+- [ ] ffmpeg reader: raw gray frames from stdout; ffprobe for size and frame count (§10.3)
+- [ ] Capture the end of ffmpeg's stderr for `FfmpegFailed` errors
+- [ ] Clean up child processes on errors and cancellation
+
+## M5: Single-video pipeline
+- [ ] `encode`: hash → FEC → order → manifest → lead-in / periodic manifest / lead-out → render → write (§4.1, §6.4)
+- [ ] `Decoder::new`, `add_video`, `status`, `finish` (§4.2, §12.1)
+- [ ] Parallel detection with a bounded queue (§10.3)
+- [ ] Discard repeated frame records by sequence number (§9.2)
+- [ ] Write to a temporary file, check SHA-256, then rename; `--force` rule (§13.4)
+- [ ] `inspect` (§12.1)
+- [ ] Integration test: encode → decode through ffmpeg with no recompression
+
+## M6: CLI
+- [ ] `clap` command definitions for `encode`, `decode`, `status`, `inspect`, `simulate` (§13.1)
+- [ ] Shared options: `--json`, `-q`, `-v`, `--ffmpeg`, `--threads` (§13.2)
+- [ ] `indicatif` progress display built on `ProgressSink`
+- [ ] Exit codes (§13.3)
+- [ ] Ctrl-C triggers `CancelToken` (`ctrlc` crate); exit code 130
+- [ ] Human-readable reports, plus JSON output
+
+## M7: Simulation
+- [ ] Profile table: `clean`, `yt-1080p-avc`, `yt-1080p-vp9`, `yt-720p`, `harsh` (§11.2)
+- [ ] `simulate`: encode → recompress → decode → compare (§11.1)
+- [ ] Statistics, including recovery margin and throughput (§11.4)
+- [ ] `--sweep` across module size, ECC level, repeat count; print a table
+- [ ] Integration test with the `yt-1080p-avc` profile on a small fixture
+- [ ] Run sweeps; choose QR defaults; update §8.2 with the results (§17 Q1)
+
+## M8: Multiple videos and resuming
+- [ ] Split into videos by `--max-duration` / `--max-size`; `VideoPlan` in the manifest (§9.4)
+- [ ] Output file naming (§9.4)
+- [ ] Work directory: save manifest and received packets; `Decoder::open_work_dir` (§12.2)
+- [ ] `df2v status --work-dir` (§13.1)
+- [ ] Status report lists videos not yet seen and per-block shortfall
+- [ ] Tests: videos decoded in any order; across separate runs; one whole video missing with `--survive-lost-videos 1`
+
+## M9: Real-world check
+- [ ] Write the YouTube calibration steps (§11.3)
+- [ ] Upload test videos at 1080p and 4K (unlisted); download with `yt-dlp`; decode with `--stats`
+- [ ] Compare against simulation profiles; adjust profile bitrates and defaults (§17 Q3, Q5)
+- [ ] Record results in `docs/` (e.g. `docs/CALIBRATION.md`)
+
+## M10: Grid codec
+- [ ] Finalize the GridCodec layout from M7–M9 measurements (§8.3)
+- [ ] Finder markers and calibration strip
+- [ ] 2-level and 4-level (Gray-coded) blocks
+- [ ] Reed-Solomon per tile with interleaving
+- [ ] Detection: locate grid, sample block centers, pick nearest level
+- [ ] Add to `simulate` sweeps; compare with QR; choose the default codec
+
+---
+
+## Later (not scheduled)
+- [ ] `df2v-tui` with ratatui (§14)
+- [ ] `df2v-tauri` desktop app (§14)
+- [ ] `df2v-mcp` server with rmcp (§14)
+- [ ] zstd compression before encoding
+- [ ] Encryption with `age`
+- [ ] Built-in ffmpeg bindings instead of calling the program
+- [ ] Several files in one set
+- [ ] Automatic repair-ratio choice from simulation results (§17 Q4)

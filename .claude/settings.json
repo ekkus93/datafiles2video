@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get(\"tool_response\") or {}).get(\"filePath\") or d.get(\"tool_input\",{}).get(\"file_path\",\"\"))'); case \"$f\" in *.rs) rustfmt --edition 2024 \"$f\";; esac 2>/dev/null || true",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

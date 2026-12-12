@@ -1,0 +1,687 @@
+# df2v Specification
+
+**Project:** datafiles2video
+**Command:** `df2v`
+**Status:** Draft v0.1 (2026-12-12)
+**License:** Apache-2.0
+
+---
+
+## 1. Overview
+
+`df2v` encodes any data file into one or more video files made of
+machine-readable frames (QR codes at first, a denser block grid later). The
+videos are designed to survive upload to YouTube and its lossy re-encoding.
+After downloading the videos again, `df2v` decodes them back into the original
+file, byte for byte, and verifies the result.
+
+### 1.1 Goals
+
+1. **Round-trip integrity:** the decoded file is identical to the input, and a
+   SHA-256 check confirms it.
+2. **Survive YouTube:** tolerate lossy recompression (VP9, AV1, H.264), color
+   subsampling (4:2:0), blur, frame-rate changes, and dropped or duplicated
+   frames.
+3. **Layered error handling:** detect corruption at every level and repair it
+   where possible.
+4. **Known expectations:** the decoder always knows which frames and videos it
+   expects and can report exactly what's missing.
+5. **Multi-video splitting:** one file can be spread across several videos.
+   They can be decoded in any order and over several sessions.
+6. **Swappable frame formats:** the way bytes become pixels sits behind a trait,
+   so QR and block-grid formats can be compared and replaced.
+7. **Frontend-agnostic core:** all logic lives in a library, so a TUI, Tauri
+   desktop app, or MCP server can be added later without restructuring.
+
+### 1.2 Non-goals (v1)
+
+- Encryption. Users can encrypt before encoding. Built-in encryption is a
+  possible future feature (§14).
+- Phone scanning or human-readable output.
+- Uploading to or downloading from YouTube. Users do that themselves, for
+  example with `yt-dlp`.
+- Real-time streaming.
+
+### 1.3 Risks and caveats
+
+- **Terms of service:** using YouTube as file storage may break its terms.
+  Videos or accounts could be removed. `df2v` must not be the only copy of
+  important data. The README must say so.
+- **Platform changes:** YouTube's encoding pipeline changes over time. Defaults
+  must be checked with real uploads (§11.3) and re-tuned when needed.
+- **Throughput:** expect roughly tens to a few hundred KB of payload per second
+  of video. Large files mean long videos.
+
+---
+
+## 2. Terminology
+
+| Term | Meaning |
+|---|---|
+| **Payload** | The input file's bytes. |
+| **Symbol** | A fixed-size piece of data made by the error-correction (FEC) layer. Either a *source* symbol (original data) or a *repair* symbol (recovery data). |
+| **Packet** | One symbol plus its RaptorQ ID (block number and symbol index). |
+| **Frame record** | One self-contained, checksummed unit: header + body + CRC32. It carries one packet or one part of the manifest. Has a global sequence number. |
+| **Tile** | One machine-readable image area holding exactly one frame record, e.g. one QR code. |
+| **Video frame** | One picture in the video. Holds one or more tiles. |
+| **Repeat count (R)** | How many consecutive video frames show the same picture. |
+| **Manifest** | Metadata that describes the whole encoding: file info, settings, FEC parameters, and which frames are in which video. |
+| **Codec** | A frame format that turns a frame record's bytes into a tile image and back (`QrCodec`, `GridCodec`). Not to be confused with the video codec. |
+| **Set** | All the videos produced by one `encode` run. Identified by its `set_id`. |
+
+---
+
+## 3. Architecture
+
+### 3.1 Workspace layout
+
+```
+datafiles2video/
+├── Cargo.toml              # workspace
+├── crates/
+│   ├── df2v-core/          # library: all logic, no terminal output
+│   └── df2v-cli/           # binary `df2v`: arguments, progress display, output
+├── docs/
+│   ├── SPEC.md
+│   └── TODO.md
+└── tests/fixtures/         # small sample input files
+```
+
+Future crates (not in v1): `df2v-tui` (ratatui), `df2v-tauri`, `df2v-mcp`
+(the `rmcp` crate).
+
+### 3.2 Layers in `df2v-core`
+
+```
+           pipeline  (encode, Decoder, inspect, simulate)
+              │
+  ┌───────────┼─────────────┬──────────────┐
+  │           │             │              │
+manifest    fec          layout          video
+  │       (RaptorQ)   (tiles → frame)  (ffmpeg I/O)
+  │           │             │
+  └──── container ─────── codec
+       (frame record)   (QrCodec, GridCodec)
+```
+
+| Module | Job |
+|---|---|
+| `container` | Frame record format: build, parse, CRC check (§5). |
+| `manifest` | Manifest struct, serialization, splitting into parts and putting them back together (§6). |
+| `fec` | Wraps RaptorQ: plans source blocks, makes source and repair packets, rebuilds blocks (§7). |
+| `codec` | The `FrameCodec` trait and its versions (§8). |
+| `layout` | Places tiles into a video frame, and finds tiles in a decoded frame (§9). |
+| `video` | `VideoWriter` and `VideoReader` traits; the ffmpeg-based versions (§10). |
+| `pipeline` | Top-level operations used by every frontend (§12). |
+| `progress` | Progress events and the cancel token (§12.3). |
+| `error` | Error types (§12.4). |
+
+### 3.3 Design rules
+
+1. The library never prints, reads from stdin, or exits the process.
+2. Long operations report progress through events and accept a cancel token.
+3. Options, reports, and status are plain structs that implement serde
+   `Serialize` / `Deserialize`.
+4. The library API is synchronous. It may use threads (rayon) internally.
+   Async frontends call it through `spawn_blocking` or similar.
+5. No global state. Everything a call needs is passed in.
+6. External programs (ffmpeg, ffprobe) are found and run only inside the
+   `video` module.
+
+---
+
+## 4. Data flow
+
+### 4.1 Encode
+
+1. Read the input file. Compute its SHA-256 and size.
+2. Choose the codec settings. They give the tile capacity in bytes; subtract
+   the frame record overhead to get the RaptorQ symbol size (§7.2).
+3. Plan the FEC source blocks and make source and repair packets.
+4. Put packets in transmission order (§7.4) and give each a global sequence
+   number.
+5. Split the sequence into videos (§9.4) and build the manifest.
+6. For each video: write lead-in manifest frames, then packet frames with a
+   manifest repeat at a fixed interval, then a lead-out.
+7. Render each frame record as a tile, lay tiles into video frames, repeat each
+   video frame R times, and send the frames to ffmpeg.
+8. Return an `EncodeReport`.
+
+### 4.2 Decode
+
+1. For each video, read frames from ffmpeg as grayscale pictures at their
+   native resolution.
+2. Find and decode every tile in each frame. Parse the frame records and
+   discard any that fail the CRC check. Discard repeats by sequence number.
+3. Rebuild the manifest from its parts once enough are found.
+4. Pass packets to the RaptorQ decoder, one decoder per source block.
+5. After every video, update the status: which blocks are complete, how many
+   symbols each block still needs, which videos haven't been seen.
+6. When every block is rebuilt, write the output, check its size and SHA-256,
+   and move it into place.
+
+---
+
+## 5. Frame record format (container v1)
+
+All integers are little-endian.
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | `magic` | ASCII `DF2V` |
+| 4 | 1 | `version` | `1` |
+| 5 | 1 | `kind` | `0` = manifest part, `1` = packet |
+| 6 | 1 | `flags` | `0` in v1. Decoders ignore bits they don't know. |
+| 7 | 1 | `reserved` | `0` |
+| 8 | 8 | `set_id` | See §5.1 |
+| 16 | 4 | `seq` | Packet: global sequence number. Manifest part: part index. |
+| 20 | 2 | `video_index` | 0-based number of the video this frame record is in |
+| 22 | 2 | `video_count` | Number of videos in the set |
+| 24 | 2 | `body_len` | Length of the body in bytes |
+| 26 | n | `body` | Packet bytes (§7.3) or manifest part (§6.3) |
+| 26+n | 4 | `crc32` | CRC-32 (IEEE) of bytes `0 .. 26+n` |
+
+Fixed overhead: **30 bytes**.
+
+### 5.1 `set_id`
+
+`set_id` = the first 8 bytes of
+`SHA-256(file_sha256 ‖ canonical serialization of the encoding settings)`.
+
+It's deterministic. Encoding the same file with different settings gives a
+different `set_id`, so the decoder can never mix packets from incompatible
+encodings.
+
+### 5.2 Validation rules
+
+A frame record is accepted only if:
+- the magic matches and the version is supported,
+- `body_len` matches the decoded tile length,
+- the CRC32 matches,
+- once a manifest is known, `set_id` and `video_count` match it.
+
+A rejected frame record is counted in the statistics and otherwise ignored.
+
+---
+
+## 6. Manifest
+
+### 6.1 Contents
+
+```rust
+struct Manifest {
+    format_version: u16,          // 1
+    tool_version: String,         // df2v version that encoded it
+    set_id: [u8; 8],
+    created_unix: u64,
+    file: FileInfo,
+    codec: CodecParams,           // enum: Qr { .. } | Grid { .. }
+    layout: LayoutParams,         // resolution, tiles per frame, repeat count, fps
+    fec: FecParams,
+    videos: Vec<VideoPlan>,
+}
+
+struct FileInfo {
+    name: String,                 // file name only; no directory parts
+    size: u64,
+    sha256: [u8; 32],
+}
+
+struct FecParams {
+    oti: [u8; 12],                // RaptorQ ObjectTransmissionInformation
+    symbol_size: u16,
+    source_blocks: u16,
+    source_symbols: u32,          // total over all blocks
+    repair_symbols: u32,          // total over all blocks
+    repair_ratio_permille: u16,   // e.g. 150 = 15%
+}
+
+struct VideoPlan {
+    index: u16,
+    first_seq: u32,               // inclusive
+    last_seq: u32,                // inclusive
+}
+```
+
+### 6.2 Serialization
+
+The manifest is serialized with `postcard` (compact binary, serde-based). Its
+first field is `format_version`, so later versions can be detected before the
+rest is read.
+
+### 6.3 Splitting into frame records
+
+The serialized manifest can be bigger than one tile. It is split into parts.
+Each part's body is:
+
+| Size | Field |
+|---|---|
+| 2 | `part_count` |
+| 4 | `manifest_len` (total serialized bytes) |
+| m | part bytes |
+
+The header's `seq` field holds the part index. The decoder puts the manifest
+back together once it has every part index from `0 .. part_count`.
+
+### 6.4 Repetition
+
+- **Lead-in:** each video starts with the complete manifest, repeated to fill
+  `lead_in` seconds (default 2 s). This also helps with weaker video quality
+  at the start of a stream.
+- **Periodic repeat:** the complete manifest is inserted again every
+  `manifest_interval` seconds (default 10 s).
+- **Lead-out:** the manifest again, for `lead_out` seconds (default 1 s).
+
+Every video carries the full manifest, so any one video tells the decoder about
+the whole set.
+
+---
+
+## 7. Error correction across frames (FEC)
+
+### 7.1 Scheme
+
+RaptorQ (RFC 6330), using the `raptorq` crate. It's a fountain code: a source
+block of K symbols can usually be rebuilt from any K, or slightly more, of its
+source and repair symbols, regardless of which ones are lost.
+
+### 7.2 Symbol size
+
+```
+symbol_size = tile_capacity − 30 (frame record overhead) − 4 (packet ID)
+```
+
+rounded down to a multiple of the alignment RaptorQ requires (`Al`; 8 bytes by
+default).
+
+### 7.3 Packet body
+
+The `raptorq` crate's `EncodingPacket` serialization: the 4-byte payload ID
+(source block number `u8`, encoding symbol ID `u24`) followed by
+`symbol_size` bytes of symbol data.
+
+### 7.4 Transmission order
+
+- Packets are interleaved **round-robin across source blocks**, so a burst of
+  lost frames is spread across blocks instead of wiping out one.
+- Each block's repair symbols are spread **evenly** through the stream, not
+  placed at the end. Every video then carries its fair share of repair data.
+
+### 7.5 Repair ratio
+
+- Default: **15%** extra (`--repair 15`).
+- Option `--survive-lost-videos k`: raise the repair ratio enough that the file
+  can be rebuilt even if any k whole videos are missing. Roughly, each block
+  needs at least `k × (largest per-video share of that block's symbols)` extra
+  symbols, plus a safety margin.
+
+### 7.6 Memory
+
+Large files are processed one source block at a time, so memory use is about
+one block, not the whole file. The largest block size is configurable
+(default 64 MiB).
+
+---
+
+## 8. Frame codecs
+
+### 8.1 Trait
+
+```rust
+pub trait FrameCodec: Send + Sync {
+    /// Codec settings, recorded in the manifest.
+    fn params(&self) -> CodecParams;
+    /// Largest frame record, in bytes, that one tile can hold.
+    fn tile_capacity(&self) -> usize;
+    /// Tile size in pixels, including any quiet zone.
+    fn tile_size(&self) -> (u32, u32);
+    /// Draw one frame record as a grayscale tile.
+    fn render(&self, record: &[u8]) -> Result<GrayImage>;
+    /// Find and decode every tile in a picture.
+    /// Returns the raw bytes of each tile it could read.
+    fn detect(&self, frame: &GrayImage) -> Vec<Vec<u8>>;
+}
+```
+
+`detect` works on the whole video frame and finds every tile in it. Tile order
+and position don't matter, because each frame record carries its own sequence
+number.
+
+### 8.2 `QrCodec` (v1)
+
+- **Making images:** the `qrcode` crate, in byte mode.
+- **Reading images:** the `rqrr` crate, which can find several QR codes in one
+  picture. Evaluate `rxing` as an alternative if `rqrr` proves weak against
+  compression damage (TODO item).
+- **Settings:**
+  - `version`: 1–40 (default 40)
+  - `ecc`: L / M / Q / H (default M)
+  - `module_px`: pixels per module (default 5)
+  - `quiet_zone`: modules of white border (default 4)
+- Strictly black and white, no gray.
+- Tile size = `(17 + 4 × version + 2 × quiet_zone) × module_px` pixels square.
+
+**Starting defaults (to be tuned with `simulate` and real uploads):**
+1920×1080, version 40, ECC M, 5 px modules → tiles 925 px square, 2 tiles per
+frame. Version 40-M holds 2331 bytes, so about 2297 bytes of symbol data per
+tile.
+
+**Rough throughput** at 30 fps with R = 2: 15 picture changes per second × 2
+tiles × ~2.3 KB ≈ **69 KB/s**, about 250 MB per hour, before repair overhead.
+This is a guess until tested.
+
+### 8.3 `GridCodec` (later milestone; draft)
+
+- The tile is a grid of square blocks, each `block_px` pixels.
+- `levels`: 2 (1 bit per block) or 4 (2 bits per block, using Gray-coded
+  brightness levels so neighboring levels differ in one bit).
+- **Finder markers** in the corners locate the grid and correct small scaling
+  or position changes.
+- A **calibration strip** shows every brightness level, so the decoder can set
+  thresholds after YouTube has changed contrast.
+- **Reading:** average the pixels around each block's center, then pick the
+  nearest calibrated level.
+- **Error correction per tile:** Reed-Solomon over bytes, e.g. RS(255, 223)
+  codewords, interleaved across the tile so a blurred patch damages many
+  codewords a little rather than one codeword badly.
+- Uses only brightness (Y). Color isn't used, because YouTube keeps color at a
+  quarter of the resolution.
+- Settings and the exact layout are decided when this milestone starts, using
+  measurements from `simulate`.
+
+---
+
+## 9. Layout
+
+### 9.1 Video frame
+
+- Resolution: 1920×1080 (default) or 3840×2160.
+- The background is white. Tiles are arranged in a grid, centered, with a
+  margin of at least one tile quiet zone from the edges.
+- Pixel format into ffmpeg: 8-bit grayscale. The encoder (H.264, `yuv420p`)
+  uses brightness only; color is neutral.
+
+### 9.2 Repeat count
+
+Each picture is shown for `R` consecutive video frames (default R = 2). The
+decoder doesn't depend on R. It reads every frame and discards repeats by
+sequence number, which makes it immune to frame-rate changes.
+
+### 9.3 Frame rate
+
+Default 30 fps. Options: 24, 25, 30, 50, 60.
+
+### 9.4 Splitting into videos
+
+- Option `--max-duration` (default 60 min) and/or `--max-size` (bytes, using
+  an estimate from the bitrate).
+- Packets are split by sequence number into continuous ranges, one range per
+  video, so each video's share of each source block is about equal (§7.4).
+- Output file names: `<stem>.df2v.<kk>of<NN>.mp4`, e.g.
+  `report.df2v.01of03.mp4`. A single video is named `<stem>.df2v.mp4`.
+- The decoder **does not** rely on file names. Everything comes from the
+  content.
+
+---
+
+## 10. Video input and output
+
+### 10.1 Requirements
+
+- `ffmpeg` and `ffprobe` must be on `PATH`, or given with `--ffmpeg` /
+  `DF2V_FFMPEG`.
+- On startup, `df2v` checks they exist and the version is new enough. If not, it
+  stops with a clear message.
+
+### 10.2 Writing (for upload)
+
+Raw grayscale frames are sent to ffmpeg's stdin:
+
+```
+ffmpeg -f rawvideo -pix_fmt gray -s WxH -r FPS -i - \
+       -c:v libx264 -preset medium -crf 16 -pix_fmt yuv420p \
+       -g <FPS/2> -bf 2 -movflags +faststart out.mp4
+```
+
+The keyframe interval (`-g`) of half the frame rate follows YouTube's upload
+recommendations. CRF, preset, and the keyframe interval can be overridden.
+
+### 10.3 Reading (downloaded videos)
+
+```
+ffmpeg -i in.mp4 -f rawvideo -pix_fmt gray -vsync 0 -
+```
+
+Frames are read at their native resolution, one `W×H` buffer at a time.
+`ffprobe` supplies the resolution and frame count for progress reporting.
+Detection runs in parallel (rayon), with a bounded queue so memory stays
+limited.
+
+### 10.4 Traits
+
+```rust
+pub trait VideoWriter { fn write_frame(&mut self, f: &GrayImage) -> Result<()>; fn finish(self: Box<Self>) -> Result<()>; }
+pub trait VideoReader: Iterator<Item = Result<GrayImage>> { fn info(&self) -> &VideoInfo; }
+```
+
+Tests can use an in-memory version that skips ffmpeg entirely.
+
+---
+
+## 11. Simulation and tuning
+
+### 11.1 `simulate`
+
+Runs the full loop on the local machine: encode → recompress with settings
+that imitate YouTube → decode → compare. It reports detailed statistics.
+
+### 11.2 Profiles
+
+| Profile | What it does |
+|---|---|
+| `clean` | No recompression; checks the pipeline itself. |
+| `yt-1080p-avc` | H.264 at about 4 Mbit/s, 1080p. |
+| `yt-1080p-vp9` | VP9 at about 2.5 Mbit/s, 1080p. |
+| `yt-720p` | Scale down to 720p and back up, then VP9. |
+| `harsh` | Low bitrate, scaling, plus frame-rate change from 30 to 25 fps. |
+
+These bitrates are **starting assumptions**. Adjust them after comparing with
+real uploads (§11.3). Profiles live in a data table, not scattered through the
+code, so adding or adjusting one is easy.
+
+### 11.3 Calibrating against YouTube
+
+A short manual procedure in the docs: upload a test video, download it with
+`yt-dlp` in the best format, run `df2v decode --stats`, and compare the error
+rates with the matching simulation profile.
+
+### 11.4 Statistics reported
+
+- video frames read; tiles found; tiles decoded
+- frame records rejected (CRC failure, bad header, wrong set)
+- unique packets per source block versus how many are needed
+- **recovery margin**: the smallest, over all blocks, of
+  (received − needed) / needed
+- success or failure, SHA-256 match
+- payload throughput (bytes per second of video)
+- `--sweep`: try several settings (module size, ECC, R) and print a table
+
+---
+
+## 12. Library API (`df2v-core`)
+
+### 12.1 Operations
+
+```rust
+pub fn encode(
+    input: &Path,
+    out_dir: &Path,
+    opts: &EncodeOptions,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<EncodeReport>;
+
+pub struct Decoder { /* holds manifest, per-block RaptorQ decoders, stats */ }
+impl Decoder {
+    pub fn new(opts: DecodeOptions) -> Result<Self>;
+    pub fn open_work_dir(dir: &Path, opts: DecodeOptions) -> Result<Self>;   // resume
+    pub fn add_video(&mut self, video: &Path, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<AddVideoReport>;
+    pub fn status(&self) -> DecodeStatus;
+    pub fn finish(self, out: &Path) -> Result<DecodeReport>;
+}
+
+pub fn inspect(video: &Path, opts: &InspectOptions, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<InspectReport>;
+
+pub fn simulate(input: &Path, opts: &SimulateOptions, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<SimulateReport>;
+```
+
+### 12.2 Incremental, resumable decoding
+
+- With a work directory, the `Decoder` saves the manifest and every unique
+  packet it has received. A later run picks up where it left off, so videos can
+  be decoded over several sessions.
+- `DecodeStatus` includes: whether the manifest is known; the file info;
+  per-block received and needed counts; videos seen and not seen; whether the
+  file can be rebuilt now.
+
+### 12.3 Progress and cancellation
+
+```rust
+pub enum Stage { Hashing, Fec, Rendering, Writing, Reading, Detecting, Rebuilding, Verifying }
+
+pub enum Event {
+    StageStarted { stage: Stage, total: Option<u64> },
+    Progress     { stage: Stage, done: u64, total: Option<u64> },
+    StageFinished{ stage: Stage },
+    VideoStarted { index: Option<u16>, path: PathBuf },
+    Warning      { message: String },
+}
+
+pub trait ProgressSink: Send + Sync { fn event(&self, e: Event); }
+
+#[derive(Clone)] pub struct CancelToken(Arc<AtomicBool>);
+```
+
+`Event` implements serde, so a frontend can forward it as JSON (Tauri events,
+MCP progress notifications). A cancelled operation returns
+`Error::Cancelled` and removes partial output files.
+
+### 12.4 Errors
+
+A `thiserror` enum in the core, including: `Io`, `FfmpegNotFound`,
+`FfmpegFailed { stderr_tail }`, `InvalidInput`, `ManifestMissing`,
+`Incomplete(DecodeStatus)`, `IntegrityMismatch { expected, actual }`,
+`IncompatibleSet`, `Cancelled`. The CLI uses `anyhow` on top.
+
+---
+
+## 13. CLI (`df2v`)
+
+### 13.1 Commands
+
+```
+df2v encode <FILE> [-o DIR] [--codec qr|grid] [--resolution 1080p|2160p]
+                   [--fps N] [--repeat N] [--repair PCT]
+                   [--survive-lost-videos K] [--max-duration DUR] [--max-size SIZE]
+                   [--qr-version N] [--qr-ecc L|M|Q|H] [--module-px N]
+                   [--crf N] [--preset NAME]
+
+df2v decode <VIDEO>... [-o FILE] [--work-dir DIR] [--stats] [--force]
+
+df2v status --work-dir DIR
+
+df2v inspect <VIDEO> [--frames N]        # read only the start unless --frames all
+
+df2v simulate <FILE> [--profile NAME]... [--sweep] [encode options]
+```
+
+### 13.2 Shared options
+
+- `--json`: print the report struct as JSON on stdout; send human messages to
+  stderr; no progress bars.
+- `-q` / `-v`: less or more output.
+- `--ffmpeg PATH`: where ffmpeg is.
+- `--threads N`
+
+### 13.3 Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | General error |
+| 2 | Bad command-line usage |
+| 3 | Not finished: more videos or frames needed (status is printed) |
+| 4 | Integrity failure: the file was rebuilt but the SHA-256 doesn't match |
+| 130 | Cancelled (Ctrl-C) |
+
+### 13.4 Output safety
+
+- `decode` writes to a temporary file in the target folder and renames it only
+  after the SHA-256 check passes.
+- It never overwrites an existing file without `--force`.
+- The file name from the manifest is cleaned: directory parts and characters
+  not allowed in file names are removed.
+
+---
+
+## 14. Future frontends and features
+
+The core API (§12) is the only thing frontends use.
+
+| Frontend | Notes |
+|---|---|
+| **TUI** (`df2v-tui`, ratatui) | Shows `ProgressSink` events live and `DecodeStatus` as a per-block map. |
+| **Tauri** (`df2v-tauri`) | Commands call the core inside `spawn_blocking`; events are forwarded as Tauri events; a cancel button sets the `CancelToken`. |
+| **MCP** (`df2v-mcp`, rmcp) | Tools: `encode`, `decode`, `status`, `inspect`, `simulate`. Arguments and results are the serde option and report structs. Progress becomes MCP progress notifications. |
+
+Possible later features: compression with zstd before encoding; encryption with
+`age`; the GridCodec with 4 brightness levels; built-in ffmpeg bindings; GPU
+detection; several files in one set.
+
+---
+
+## 15. Testing
+
+- **Unit:** frame record round trip and CRC rejection; manifest serialization
+  and splitting; FEC rebuilding with random loss below and above the limit;
+  transmission order properties; file-name cleaning.
+- **Codec:** render → detect on clean images; with Gaussian blur, JPEG
+  compression, scaling, and added noise (using the `image` crate) for quick
+  checks without ffmpeg.
+- **Property tests** (`proptest`): random payloads and random loss patterns.
+- **Integration:** full encode → decode through ffmpeg with the `clean` and
+  `yt-1080p-avc` profiles on small fixture files. Skipped with a clear message
+  when ffmpeg isn't installed.
+- **CI:** `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`; a
+  separate job with ffmpeg installed for the integration tests.
+
+---
+
+## 16. Dependencies (planned)
+
+| Purpose | Crate |
+|---|---|
+| QR generation / detection | `qrcode`, `rqrr` (evaluate `rxing`) |
+| Images | `image` |
+| FEC | `raptorq` |
+| Reed-Solomon (GridCodec) | `reed-solomon` or similar, chosen at that milestone |
+| Hashing / checksums | `sha2`, `crc32fast` |
+| Serialization | `serde`, `postcard`, `serde_json` |
+| Errors | `thiserror` (core), `anyhow` (CLI) |
+| Parallelism | `rayon` |
+| CLI | `clap` (derive), `indicatif`, `ctrlc` |
+| Testing | `proptest`, `tempfile` |
+
+---
+
+## 17. Open questions
+
+1. Are the starting QR defaults (version 40, ECC M, 5 px, 2 tiles) the best
+   choice after testing? Bigger or smaller versions with more tiles might do
+   better.
+2. Is `rqrr` robust enough against compression damage, or is `rxing` needed?
+3. What are YouTube's actual bitrates and processing for these videos at 1080p
+   and 4K? (Answered by §11.3.)
+4. Should the encoder choose the repair ratio automatically from simulation
+   results?
+5. Should 4K be the default if it gives a much higher bitrate on YouTube?
