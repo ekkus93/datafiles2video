@@ -13,6 +13,7 @@ pub mod params;
 pub mod pipeline;
 pub mod progress;
 pub mod sanitize;
+pub mod simulate;
 pub mod video;
 
 pub use error::{Error, Result};
