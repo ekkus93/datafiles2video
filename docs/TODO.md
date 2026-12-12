@@ -87,8 +87,9 @@ Milestones are in order; each one should end with passing tests.
 - [x] Statistics, including recovery margin and throughput (§11.4)
 - [x] `--sweep` across module size, ECC level, repeat count; print a table
 - [x] Integration test with the `yt-1080p-avc` profile on a small fixture
-- [x] Run sweeps (`docs/notes/simulation-results.md`); [ ] choose QR and grid defaults; update §8.2 and §8.3 with the results (§17 Q1, Q6)
-- [ ] Make the grid the default codec once it beats QR (§8)
+- [x] Run sweeps (`docs/notes/simulation-results.md`); keep the starting QR and grid defaults until real uploads (M9) say otherwise (§17 Q1, Q6)
+- [x] Make the grid the default codec once it beats QR (§8)
+- [x] Report actual vs target bitrate per profile; warn on encoder overshoot (§11.2)
 
 ## M8: Multiple videos and resuming
 - [ ] Split into videos by `--max-duration` / `--max-size` / `--videos N`, evenly sized parts; `VideoPlan` in the manifest (§9.4)
@@ -99,7 +100,7 @@ Milestones are in order; each one should end with passing tests.
 - [ ] Tests: videos decoded in any order; across separate runs; one whole video missing with `--survive-lost-videos 1`
 
 ## M9: Real-world check
-- [ ] Write the YouTube calibration steps (§11.3)
+- [x] Write the YouTube calibration steps (§11.3): `docs/CALIBRATION.md`
 - [ ] Upload test videos at 1080p and 4K (unlisted); download with `yt-dlp`; decode with `--stats`
 - [ ] Compare against simulation profiles; adjust profile bitrates and defaults (§17 Q3, Q5)
 - [ ] Record results in `docs/` (e.g. `docs/CALIBRATION.md`)

@@ -722,7 +722,7 @@ mod tests {
                 "{bad:?}"
             );
         }
-        assert!(GridCodec::new(CodecParams::default(), HD).is_err());
+        assert!(GridCodec::new(CodecParams::default_qr(), HD).is_err());
         assert!(GridCodec::new(CodecParams::default_grid(), (100, 100)).is_err());
         assert!(GridCodec::new(CodecParams::default_grid(), (0, 0)).is_err());
         // Big enough for the finders, but not for one codeword.

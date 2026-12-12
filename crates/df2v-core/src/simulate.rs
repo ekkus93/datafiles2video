@@ -29,6 +29,8 @@ use crate::{Error, Result};
 
 /// Lowest bitrate a scaled profile will ask for, in kbit/s.
 pub const MIN_KBPS: u32 = 50;
+/// Warn when a profile's output bitrate exceeds its target by this factor.
+const OVERSHOOT_WARN: f64 = 1.5;
 /// Frame size the profile bitrates are quoted for.
 const REF_PIXELS: f64 = 1920.0 * 1080.0;
 /// Frame height the `scale_height` values are quoted for.
@@ -89,9 +91,14 @@ impl Step {
         }
     }
 
+    /// Bitrate asked for, in kbit/s, for input frames of `width`x`height`.
+    pub fn target_kbps(&self, width: u32, height: u32) -> u32 {
+        scaled_kbps(self.kbps, width, height)
+    }
+
     /// ffmpeg output arguments for frames of `width`x`height`.
     pub fn ffmpeg_args(&self, width: u32, height: u32) -> Vec<String> {
-        let kbps = scaled_kbps(self.kbps, width, height);
+        let kbps = self.target_kbps(width, height);
         let mut filters: Vec<String> = Vec::new();
         if let Some(fps) = self.fps {
             filters.push(format!("fps={fps}"));
@@ -350,6 +357,13 @@ pub struct ProfileResult {
     /// Size of the transcoded videos in bytes (equals `encoded_bytes` for
     /// `clean`).
     pub transcoded_bytes: u64,
+    /// Bitrate the profile's last step asked for, in kbit/s (`None` for
+    /// `clean`).
+    pub target_kbps: Option<u32>,
+    /// Bitrate the transcoded videos actually have, in kbit/s. Encoders can
+    /// overshoot the target badly on noise-like frames (libvpx does), which
+    /// makes a profile gentler than its name says.
+    pub actual_kbps: Option<f64>,
     pub transcode_secs: f64,
     pub decode_secs: f64,
     /// Why decoding failed, when it did (not an error of `simulate`).
@@ -478,9 +492,10 @@ fn run_profile(
     let mut transcoded_bytes = 0;
     let mut video_size = None;
     let mut failure = None;
+    let mut target_kbps = None;
     for video in &report.videos {
         cancel.check()?;
-        let (path, temps, secs) = transcode_video(
+        let (path, temps, secs, target) = transcode_video(
             cfg,
             profile,
             &video.path,
@@ -490,6 +505,7 @@ fn run_profile(
             cancel,
         )?;
         transcode_secs += secs;
+        target_kbps = target.or(target_kbps);
         transcoded_bytes += file_len(&path);
         if let Ok(info) = probe_video(cfg, &path) {
             video_size = Some((info.width, info.height));
@@ -525,6 +541,20 @@ fn run_profile(
     let _ = std::fs::remove_dir_all(&dec_dir);
 
     let (recovery_margin, margin_is_estimate) = margin(&status);
+    let video_secs: f64 = report.videos.iter().map(|v| v.duration_secs).sum();
+    let actual_kbps = (target_kbps.is_some() && video_secs > 0.0)
+        .then(|| transcoded_bytes as f64 * 8.0 / video_secs / 1000.0);
+    if let (Some(t), Some(a)) = (target_kbps, actual_kbps)
+        && a > f64::from(t) * OVERSHOOT_WARN
+    {
+        progress.event(Event::Warning {
+            message: format!(
+                "profile {}: the encoder used {a:.0} kbit/s against a target of {t} kbit/s; \
+                 the result is gentler than the profile intends",
+                profile.name
+            ),
+        });
+    }
     let success = status.complete && sha_match;
     if success {
         failure = None;
@@ -556,6 +586,8 @@ fn run_profile(
         payload_bytes_per_sec: report.payload_bytes_per_sec,
         encoded_bytes,
         transcoded_bytes,
+        target_kbps,
+        actual_kbps,
         transcode_secs,
         decode_secs,
         failure,
@@ -563,7 +595,8 @@ fn run_profile(
 }
 
 /// Apply the profile's steps to one video. Returns the final path, the
-/// temporary files to delete after decoding, and the time taken.
+/// temporary files to delete after decoding, the time taken, and the last
+/// step's target bitrate.
 fn transcode_video(
     cfg: &FfmpegConfig,
     profile: &Profile,
@@ -572,14 +605,15 @@ fn transcode_video(
     index: u16,
     progress: &dyn ProgressSink,
     cancel: &CancelToken,
-) -> Result<(PathBuf, Vec<PathBuf>, f64)> {
+) -> Result<(PathBuf, Vec<PathBuf>, f64, Option<u32>)> {
     if profile.steps.is_empty() {
-        return Ok((video.to_path_buf(), Vec::new(), 0.0));
+        return Ok((video.to_path_buf(), Vec::new(), 0.0, None));
     }
     let info = probe_video(cfg, video)?;
     let (mut w, mut h) = (info.width, info.height);
     let mut current = video.to_path_buf();
     let mut temps = Vec::new();
+    let mut target = None;
     let t = Instant::now();
     for (n, step) in profile.steps.iter().enumerate() {
         let out = work.join(format!(
@@ -592,6 +626,7 @@ fn transcode_video(
             path: out.clone(),
         });
         let args = step.ffmpeg_args(w, h);
+        target = Some(step.target_kbps(w, h));
         let res = transcode(cfg, &current, &out, &args, cancel);
         temps.push(out.clone());
         if let Err(e) = res {
@@ -605,7 +640,7 @@ fn transcode_video(
         }
         current = out;
     }
-    Ok((current, temps, t.elapsed().as_secs_f64()))
+    Ok((current, temps, t.elapsed().as_secs_f64(), target))
 }
 
 fn hash_file(path: &Path) -> Result<[u8; 32]> {

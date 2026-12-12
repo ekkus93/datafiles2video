@@ -32,18 +32,18 @@ pub fn build_options(a: &EncodeSettings, g: &GlobalOpts) -> Result<EncodeOptions
     reject_multi_video(a)?;
     let mut o = EncodeOptions::default();
 
-    let grid = a.codec == Some(CodecArg::Grid);
+    let grid = a.codec != Some(CodecArg::Qr);
     let qr_given = a.qr_version.is_some() || a.qr_ecc.is_some() || a.module_px.is_some();
     let grid_given =
         a.grid_block_px.is_some() || a.grid_levels.is_some() || a.grid_parity.is_some();
     if grid && qr_given {
         return Err(usage(
-            "--qr-version, --qr-ecc and --module-px apply to --codec qr only",
+            "--qr-version, --qr-ecc and --module-px need --codec qr",
         ));
     }
     if !grid && grid_given {
         return Err(usage(
-            "--grid-block-px, --grid-levels and --grid-parity need --codec grid",
+            "--grid-block-px, --grid-levels and --grid-parity apply to --codec grid only",
         ));
     }
 
@@ -70,9 +70,9 @@ pub fn build_options(a: &EncodeSettings, g: &GlobalOpts) -> Result<EncodeOptions
             mut ecc,
             mut module_px,
             quiet_zone,
-        } = CodecParams::default()
+        } = CodecParams::default_qr()
         else {
-            unreachable!("the default codec is QR")
+            unreachable!("default_qr is a QR codec")
         };
         version = a.qr_version.unwrap_or(version);
         module_px = a.module_px.unwrap_or(module_px);
@@ -252,7 +252,17 @@ mod tests {
 
     #[test]
     fn qr_options_and_tiles() {
-        let o = build(&["--qr-version", "10", "--qr-ecc", "h", "--module-px", "4"]).unwrap();
+        let o = build(&[
+            "--codec",
+            "qr",
+            "--qr-version",
+            "10",
+            "--qr-ecc",
+            "h",
+            "--module-px",
+            "4",
+        ])
+        .unwrap();
         assert_eq!(
             o.codec,
             CodecParams::Qr {
@@ -263,7 +273,7 @@ mod tests {
             }
         );
         assert_eq!(o.layout.tiles, (0, 0));
-        let o = build(&["--resolution", "2160p"]).unwrap();
+        let o = build(&["--codec", "qr", "--resolution", "2160p"]).unwrap();
         assert_eq!((o.layout.width, o.layout.height), (3840, 2160));
         assert_eq!(o.layout.tiles, (0, 0));
     }
@@ -272,7 +282,9 @@ mod tests {
     fn rejects_mixed_codec_options() {
         let e = build(&["--codec", "grid", "--qr-version", "5"]).unwrap_err();
         assert_eq!(crate::error::exit_code(&e), 2);
-        let e = build(&["--grid-levels", "4"]).unwrap_err();
+        let e = build(&["--qr-version", "5"]).unwrap_err();
+        assert_eq!(crate::error::exit_code(&e), 2);
+        let e = build(&["--codec", "qr", "--grid-levels", "4"]).unwrap_err();
         assert_eq!(crate::error::exit_code(&e), 2);
     }
 

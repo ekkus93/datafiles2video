@@ -60,7 +60,7 @@ fn usage_errors_exit_2() {
     assert_eq!(code(&df2v(&["encode"])), 2);
     assert_eq!(code(&df2v(&["encode", "f", "--grid-levels", "3"])), 2);
     // Parsed fine but contradictory.
-    let o = df2v(&["encode", "f", "--grid-levels", "4"]);
+    let o = df2v(&["encode", "f", "--qr-version", "5"]);
     assert_eq!(code(&o), 2);
     assert!(text(&o.stderr).starts_with("error:"));
 }

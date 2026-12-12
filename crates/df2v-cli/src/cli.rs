@@ -174,7 +174,7 @@ pub struct EncodeArgs {
 /// Encoding settings shared by `encode` and `simulate`.
 #[derive(Debug, Clone, Args)]
 pub struct EncodeSettings {
-    /// Frame codec (default: qr)
+    /// Frame codec (default: grid)
     #[arg(long, value_enum)]
     pub codec: Option<CodecArg>,
 

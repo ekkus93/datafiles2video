@@ -124,6 +124,16 @@ fn margin(p: &ProfileResult) -> String {
     }
 }
 
+fn bitrate(p: &ProfileResult) -> String {
+    match (p.actual_kbps, p.target_kbps) {
+        (Some(a), Some(t)) => {
+            let mark = if a > f64::from(t) * 1.5 { "!" } else { "" };
+            format!("{a:.0}{mark} ({t})")
+        }
+        _ => "-".into(),
+    }
+}
+
 fn summarize(r: &SimulateReport, ctx: &Ctx) {
     let secs: f64 = r.encode.videos.iter().map(|v| v.duration_secs).sum();
     ctx.out.info(format!(
@@ -134,17 +144,18 @@ fn summarize(r: &SimulateReport, ctx: &Ctx) {
         format_size(r.encode.payload_bytes_per_sec as u64),
     ));
     ctx.out.info(format!(
-        "{:<14} {:<6} {:>8} {:>8} {:>10} {:>9}",
-        "profile", "result", "lost", "margin", "size", "decode"
+        "{:<14} {:<6} {:>8} {:>8} {:>10} {:>14} {:>9}",
+        "profile", "result", "lost", "margin", "size", "kbit/s (asked)", "decode"
     ));
     for p in &r.profiles {
         ctx.out.info(format!(
-            "{:<14} {:<6} {:>7.1}% {:>8} {:>10} {:>8.1}s",
+            "{:<14} {:<6} {:>7.1}% {:>8} {:>10} {:>14} {:>8.1}s",
             p.profile,
             if p.success { "ok" } else { "FAIL" },
             p.packet_loss_rate * 100.0,
             margin(p),
             format_size(p.transcoded_bytes),
+            bitrate(p),
             p.decode_secs,
         ));
         if let Some(f) = &p.failure {
@@ -153,7 +164,7 @@ fn summarize(r: &SimulateReport, ctx: &Ctx) {
     }
     ctx.out.info(
         "lost = packets never received; margin = spare packets over the minimum \
-         (~ = estimate once every block is rebuilt)",
+         (~ = estimate once every block is rebuilt); ! = encoder overshot its target",
     );
 }
 

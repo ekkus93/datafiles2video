@@ -411,7 +411,7 @@ mod tests {
     }
 
     fn default_codec() -> QrCodec {
-        QrCodec::new(CodecParams::default()).unwrap()
+        QrCodec::new(CodecParams::default_qr()).unwrap()
     }
 
     /// Paste tiles onto a white canvas at the given positions.

@@ -36,7 +36,8 @@ pub enum CodecParams {
 }
 
 impl CodecParams {
-    /// Starting grid defaults from SPEC §8.3 (to be tuned in M7).
+    /// Grid defaults (SPEC §8.3): 4 px cells, 2 levels, RS(255, 223).
+    /// Chosen with `simulate` (docs/notes/simulation-results.md).
     pub fn default_grid() -> Self {
         CodecParams::Grid {
             block_px: 4,
@@ -44,17 +45,22 @@ impl CodecParams {
             rs_parity: 32,
         }
     }
-}
 
-impl Default for CodecParams {
-    /// Starting defaults from SPEC §8.2 (to be tuned in M7).
-    fn default() -> Self {
+    /// QR defaults (SPEC §8.2): version 40, ECC M, 5 px modules.
+    pub fn default_qr() -> Self {
         CodecParams::Qr {
             version: 40,
             ecc: QrEcc::M,
             module_px: 5,
             quiet_zone: 4,
         }
+    }
+}
+
+impl Default for CodecParams {
+    /// The block grid is the default codec (SPEC §8).
+    fn default() -> Self {
+        Self::default_grid()
     }
 }
 

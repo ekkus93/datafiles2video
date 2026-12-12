@@ -355,11 +355,12 @@ size plus repair overhead), deleted when encoding ends.
 
 ## 8. Frame codecs
 
-Two codecs exist. The **block grid (§8.3) is the intended main format**,
+Two codecs exist. The **block grid (§8.3) is the default and main format**,
 because it holds much more data per frame. The QR codec (§8.2) is the
 baseline: simpler and already robust, used to compare against and as a
-fallback. The default switches to the grid once `simulate` (§11) shows it
-beats QR under YouTube-like recompression.
+fallback (`--codec qr`). `simulate` (§11) showed the grid matching or beating
+QR under every profile, at about 2.7× the payload rate
+(`docs/notes/simulation-results.md`).
 
 ### 8.1 Trait
 
@@ -610,7 +611,11 @@ that imitate YouTube → decode → compare. It reports detailed statistics.
 | `harsh` | Low bitrate, scaling, plus frame-rate change from 30 to 25 fps. |
 
 These bitrates are **starting assumptions**. Adjust them after comparing with
-real uploads (§11.3). Profiles live in a data table, not scattered through the
+real uploads (§11.3). On these noise-like frames libvpx overshoots its target
+badly (about 10 Mbit/s for a 2.5 Mbit/s target, even with two-pass encoding
+about 4 Mbit/s), so the VP9 profiles are gentler than their names say. Each
+profile result reports the target and the actual bitrate, and `simulate`
+warns when the actual one is more than 1.5× the target. Profiles live in a data table, not scattered through the
 code, so adding or adjusting one is easy.
 
 ### 11.3 Calibrating against YouTube
@@ -716,7 +721,7 @@ A `thiserror` enum in the core, including: `Io`, `FfmpegNotFound`,
 ### 13.1 Commands
 
 ```
-df2v encode <FILE> [-o DIR] [--codec qr|grid] [--resolution 1080p|2160p]
+df2v encode <FILE> [-o DIR] [--codec grid|qr] [--resolution 1080p|2160p]
                    [--fps N] [--repeat N] [--repair PCT]
                    [--survive-lost-videos K] [--max-duration DUR] [--max-size SIZE]
                    [--videos N] [--no-name]
