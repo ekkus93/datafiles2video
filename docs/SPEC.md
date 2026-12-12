@@ -277,6 +277,12 @@ back together once it has every part index from `0 .. part_count`.
 Every video carries the full manifest, so any one video tells the decoder about
 the whole set.
 
+**Manifest frames are always QR codes,** whatever codec the data frames use,
+with fixed settings: version 20, ECC Q (382 bytes per code), 6 px modules,
+4-module quiet zone, as many codes per frame as fit (3 at 1080p). QR codes
+locate themselves, so the decoder can read the manifest without knowing any
+settings, then learn the data codec, resolution and grid layout from it.
+
 ### 6.5 File metadata and privacy
 
 - The encoder records the file's last-modified time and, on Unix, its
@@ -342,6 +348,12 @@ one block, not the whole file. The largest block size is configurable
 
 ## 8. Frame codecs
 
+Two codecs exist. The **block grid (§8.3) is the intended main format**,
+because it holds much more data per frame. The QR codec (§8.2) is the
+baseline: simpler and already robust, used to compare against and as a
+fallback. The default switches to the grid once `simulate` (§11) shows it
+beats QR under YouTube-like recompression.
+
 ### 8.1 Trait
 
 ```rust
@@ -364,7 +376,7 @@ pub trait FrameCodec: Send + Sync {
 and position don't matter, because each frame record carries its own sequence
 number.
 
-### 8.2 `QrCodec` (v1)
+### 8.2 `QrCodec` (baseline)
 
 - **Making images:** the `qrcode` crate, in byte mode.
 - **Reading images:** `rxing` is the main reader: it was more robust and
@@ -391,24 +403,96 @@ tile.
 tiles × ~2.3 KB ≈ **69 KB/s**, about 250 MB per hour, before repair overhead.
 This is a guess until tested.
 
-### 8.3 `GridCodec` (later milestone; draft)
+### 8.3 `GridCodec` (main format)
 
-- The tile is a grid of square blocks, each `block_px` pixels.
-- `levels`: 2 (1 bit per block) or 4 (2 bits per block, using Gray-coded
-  brightness levels so neighboring levels differ in one bit).
-- **Finder markers** in the corners locate the grid and correct small scaling
-  or position changes.
-- A **calibration strip** shows every brightness level, so the decoder can set
-  thresholds after YouTube has changed contrast.
-- **Reading:** average the pixels around each block's center, then pick the
-  nearest calibrated level.
-- **Error correction per tile:** Reed-Solomon over bytes, e.g. RS(255, 223)
-  codewords, interleaved across the tile so a blurred patch damages many
-  codewords a little rather than one codeword badly.
-- Uses only brightness (Y). Color isn't used, because YouTube keeps color at a
-  quarter of the resolution.
-- Settings and the exact layout are decided when this milestone starts, using
-  measurements from `simulate`.
+One grid fills the whole video frame (layout `tiles = (1, 1)`), so a frame
+holds one frame record. Only brightness is used; color isn't, because YouTube
+keeps color at a quarter of the resolution.
+
+#### 8.3.1 Settings (`CodecParams::Grid`)
+
+| Setting | Default | Notes |
+|---|---|---|
+| `block_px` | 4 | Pixels per cell side. Needn't divide the width or height; leftover pixels form a white margin, split evenly. |
+| `levels` | 2 | 2 = black/white, 1 bit per cell. 4 = four gray levels, 2 bits per cell. |
+| `rs_parity` | 32 | Reed-Solomon parity bytes per 255-byte codeword: RS(255, 223) by default, repairing up to 16 bad bytes per codeword. Even, 2..=128. |
+
+The frame size comes from `LayoutParams`; `GridCodec::new(params, (width,
+height))`.
+
+#### 8.3.2 Cell layout
+
+The frame is divided into `C = floor(W / block_px)` × `R = floor(H /
+block_px)` cells (480 × 270 at 1080p with 4 px cells). Coordinates below are
+in cells, origin top-left.
+
+- **Margin:** the outermost 2 cells on every side are white.
+- **Finder markers:** in each of the 4 corners, just inside the margin, an
+  8 × 8 area: a 7 × 7 QR-style finder (black 7 × 7 ring, white 5 × 5 ring,
+  black 3 × 3 center) plus a 1-cell white separator on its inner sides.
+- **Timing and calibration border:** a 1-cell line just inside the margin on
+  all four sides, between the finder areas. Along each line the cells cycle
+  through the levels `0, 1, …, levels−1, 0, 1, …` (for 2 levels:
+  black, white, black, …). It's used to correct cell positions and to measure
+  what each level looks like after compression.
+- **Data area:** every other cell, read row by row, left to right, top to
+  bottom.
+
+#### 8.3.3 Levels
+
+- 2 levels: bit 1 = black (0), bit 0 = white (255).
+- 4 levels: brightness 0, 85, 170, 255, Gray-coded so neighboring levels
+  differ in one bit: bits `00` → 255, `01` → 170, `11` → 85, `10` → 0.
+
+#### 8.3.4 Bytes, Reed-Solomon, interleaving
+
+1. Data capacity in bits = data cells × bits per cell. Whole bytes:
+   `B = floor(bits / 8)`.
+2. `n = floor(B / 255)` codewords, each with `k = 255 − rs_parity` data
+   bytes. Leftover cells are white and ignored.
+3. Tile payload = 2-byte little-endian length, then the frame record, padded
+   with zeros to `n × k` bytes. So `tile_capacity = n × k − 2`.
+4. The payload is split into `n` chunks of `k` bytes; each becomes one
+   codeword (`reed-solomon` crate, GF(2^8)).
+5. **Interleaving:** byte `j` of codeword `i` goes to stream position
+   `j × n + i`. Consecutive bytes, and so neighboring cells, belong to
+   different codewords; a damaged patch touches many codewords a little.
+6. Stream bits fill data cells in order, most significant bit first.
+
+At 1080p with defaults this gives about 124,000 data cells, 61 codewords and
+a capacity of about 13.6 KB per frame.
+
+#### 8.3.5 Decoding
+
+1. If the frame isn't the layout's size (downloaded at another resolution),
+   rescale it to the layout's size first.
+2. **Locate the finders:** search near each expected corner position (within
+   a few cells) for the best match with the finder pattern, giving 4 center
+   points.
+3. **Map cells to pixels:** interpolate between the 4 finder centers
+   (bilinear), so small shifts, scaling and skew are absorbed. Refine with
+   the timing border if it measurably helps.
+4. **Sample:** average the central part of each cell (about the middle half
+   in each direction), avoiding edges blurred by compression.
+5. **Calibrate:** from the timing border, measure the average brightness of
+   each level; thresholds are the midpoints between neighboring levels.
+   Use thresholds local to each region of the frame (e.g. from the nearest
+   border segments) if that measurably helps, since compression changes
+   brightness unevenly.
+6. **Read** each cell as the nearest level, rebuild the byte stream,
+   de-interleave, and correct each codeword. Optionally, mark bytes made of
+   low-confidence cells (values near a threshold) as erasures, which
+   Reed-Solomon can repair twice as many of; use only if it measurably helps.
+7. If any codeword can't be corrected, the frame yields nothing; otherwise
+   `detect` returns the one frame record (length prefix removed). The frame
+   record's CRC is still checked afterwards (§5.2).
+
+#### 8.3.6 Starting estimate
+
+About 13.6 KB per frame × 15 picture changes per second (30 fps, R = 2) ≈
+**200 KB/s, about 700 MB per video hour**, before RaptorQ overhead; roughly
+twice that with 4 levels if it survives. QR gives about 69 KB/s. These are
+guesses until `simulate` and real uploads confirm them.
 
 ---
 
@@ -725,3 +809,5 @@ detection; several files in one set.
 4. Should the encoder choose the repair ratio automatically from simulation
    results?
 5. Should 4K be the default if it gives a much higher bitrate on YouTube?
+6. Grid: which `block_px`, `levels` and `rs_parity` survive YouTube best, and
+   at 4K, is a smaller cell (relative to the frame) worth it?

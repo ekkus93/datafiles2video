@@ -52,6 +52,7 @@ Milestones are in order; each one should end with passing tests.
 
 ## M5: Single-video pipeline
 - [ ] `encode`: hash → FEC → order → manifest → lead-in / periodic manifest / lead-out → render → write (§4.1, §6.4)
+- [ ] Manifest frames always QR with fixed settings; data frames use the chosen codec (§6.4)
 - [ ] `Decoder::new`, `add_video`, `status`, `finish` (§4.2, §12.1)
 - [ ] Parallel detection with a bounded queue (§10.3)
 - [ ] Discard repeated frame records by sequence number (§9.2)
@@ -60,6 +61,16 @@ Milestones are in order; each one should end with passing tests.
 - [ ] `--no-name`: omit name/metadata from the manifest, generic video and output names (§6.5)
 - [ ] `inspect` (§12.1)
 - [ ] Integration test: encode → decode through ffmpeg with no recompression
+
+## M5b: Grid codec (in parallel with M5)
+- [x] `CodecParams::Grid` and `reed-solomon` dependency (§8.3.1)
+- [ ] `GridCodec::new`, capacity calculation (§8.3.1, §8.3.4)
+- [ ] Cell layout: margin, corner finders, timing and calibration border (§8.3.2)
+- [ ] 2-level and 4-level (Gray-coded) cells (§8.3.3)
+- [ ] Reed-Solomon codewords with interleaving (§8.3.4)
+- [ ] Decoding: rescale, locate finders, map cells, sample, calibrate, correct (§8.3.5)
+- [ ] Tests: clean round trip; blur, JPEG, rescale, noise, small shifts (§15)
+- [ ] Degradation sweep and timing; results in `docs/notes/grid-eval.md`
 
 ## M6: CLI
 - [ ] `clap` command definitions for `encode`, `decode`, `status`, `inspect`, `simulate` (§13.1)
@@ -75,7 +86,8 @@ Milestones are in order; each one should end with passing tests.
 - [ ] Statistics, including recovery margin and throughput (§11.4)
 - [ ] `--sweep` across module size, ECC level, repeat count; print a table
 - [ ] Integration test with the `yt-1080p-avc` profile on a small fixture
-- [ ] Run sweeps; choose QR defaults; update §8.2 with the results (§17 Q1)
+- [ ] Run sweeps; choose QR and grid defaults; update §8.2 and §8.3 with the results (§17 Q1, Q6)
+- [ ] Make the grid the default codec once it beats QR (§8)
 
 ## M8: Multiple videos and resuming
 - [ ] Split into videos by `--max-duration` / `--max-size` / `--videos N`, evenly sized parts; `VideoPlan` in the manifest (§9.4)
@@ -90,14 +102,6 @@ Milestones are in order; each one should end with passing tests.
 - [ ] Upload test videos at 1080p and 4K (unlisted); download with `yt-dlp`; decode with `--stats`
 - [ ] Compare against simulation profiles; adjust profile bitrates and defaults (§17 Q3, Q5)
 - [ ] Record results in `docs/` (e.g. `docs/CALIBRATION.md`)
-
-## M10: Grid codec
-- [ ] Finalize the GridCodec layout from M7–M9 measurements (§8.3)
-- [ ] Finder markers and calibration strip
-- [ ] 2-level and 4-level (Gray-coded) blocks
-- [ ] Reed-Solomon per tile with interleaving
-- [ ] Detection: locate grid, sample block centers, pick nearest level
-- [ ] Add to `simulate` sweeps; compare with QR; choose the default codec
 
 ---
 

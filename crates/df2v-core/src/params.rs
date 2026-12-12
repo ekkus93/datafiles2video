@@ -24,7 +24,26 @@ pub enum CodecParams {
         /// White border, in modules.
         quiet_zone: u32,
     },
-    // `Grid { .. }` is added in milestone M10 (SPEC §8.3).
+    /// Block grid filling the whole video frame (SPEC §8.3).
+    Grid {
+        /// Pixels per block (cell) side.
+        block_px: u32,
+        /// Brightness levels per block: 2 (1 bit) or 4 (2 bits).
+        levels: u8,
+        /// Reed-Solomon parity bytes per 255-byte codeword.
+        rs_parity: u8,
+    },
+}
+
+impl CodecParams {
+    /// Starting grid defaults from SPEC §8.3 (to be tuned in M7).
+    pub fn default_grid() -> Self {
+        CodecParams::Grid {
+            block_px: 4,
+            levels: 2,
+            rs_parity: 32,
+        }
+    }
 }
 
 impl Default for CodecParams {

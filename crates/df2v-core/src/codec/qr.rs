@@ -62,7 +62,10 @@ impl QrCodec {
             ecc,
             module_px,
             quiet_zone,
-        } = params;
+        } = params
+        else {
+            return Err(Error::InvalidInput("QrCodec needs CodecParams::Qr".into()));
+        };
         if !(1..=40).contains(&version) {
             return Err(Error::InvalidInput(format!(
                 "QR version must be 1..=40, got {version}"
