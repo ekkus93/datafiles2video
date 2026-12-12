@@ -1,0 +1,698 @@
+//! File → video (SPEC §4.1).
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use image::GrayImage;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{
+    VideoToolOptions, hex, make_codec, manifest_codec, output_stem, settings_bytes,
+    symbol_size_for, video_file_name,
+};
+use crate::container::{FrameKind, FrameRecord, RECORD_OVERHEAD, compute_set_id};
+use crate::fec::{FecPlan, encode_block};
+use crate::layout::{Layout, max_tiles};
+use crate::manifest::{FORMAT_VERSION, FileInfo, Manifest, VideoPlan};
+use crate::params::{CodecParams, LayoutParams};
+use crate::progress::{CancelToken, Event, ProgressSink, Stage};
+use crate::video::VideoWriter;
+use crate::video::ffmpeg::{FfmpegConfig, FfmpegWriter};
+use crate::{Error, Result};
+
+/// Encoding settings (SPEC §13.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncodeOptions {
+    pub codec: CodecParams,
+    /// Resolution, fps, repeat count, tiles. `tiles == (0, 0)` means "as many
+    /// as fit"; the grid codec always uses `(1, 1)`.
+    pub layout: LayoutParams,
+    /// Repair overhead in thousandths (150 = 15%).
+    pub repair_permille: u16,
+    /// Largest RaptorQ source block, in bytes (SPEC §7.6).
+    pub max_block_bytes: u64,
+    pub lead_in_secs: f64,
+    pub manifest_interval_secs: f64,
+    pub lead_out_secs: f64,
+    /// Withhold the file name and metadata (SPEC §6.5).
+    pub no_name: bool,
+    /// Overwrite existing output videos.
+    pub force: bool,
+    pub tools: VideoToolOptions,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        EncodeOptions {
+            codec: CodecParams::default(),
+            layout: LayoutParams::default(),
+            repair_permille: 150,
+            max_block_bytes: 64 << 20,
+            lead_in_secs: 2.0,
+            manifest_interval_secs: 10.0,
+            lead_out_secs: 1.0,
+            no_name: false,
+            force: false,
+            tools: VideoToolOptions::default(),
+        }
+    }
+}
+
+/// One written video.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutputVideo {
+    pub index: u16,
+    pub path: PathBuf,
+    /// Distinct pictures (each shown `repeat` times).
+    pub pictures: u64,
+    pub frames: u64,
+    pub duration_secs: f64,
+    /// File size, when the writer produced a file.
+    pub bytes: Option<u64>,
+}
+
+/// What `encode` produced (SPEC §12.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncodeReport {
+    pub set_id: String,
+    pub file: FileInfo,
+    pub codec: CodecParams,
+    pub layout: LayoutParams,
+    pub tile_capacity: usize,
+    pub symbol_size: u16,
+    pub source_blocks: u16,
+    pub source_symbols: u64,
+    pub repair_symbols: u64,
+    pub packets: u64,
+    pub manifest_parts: usize,
+    pub videos: Vec<OutputVideo>,
+    /// File bytes per second of video, over all videos.
+    pub payload_bytes_per_sec: f64,
+}
+
+/// Creates a writer for `path` with frames of `layout`'s size and fps.
+pub type WriterFactory<'a> = dyn FnMut(&Path, &LayoutParams) -> Result<Box<dyn VideoWriter>> + 'a;
+
+/// Encode `input` into video(s) in `out_dir` through ffmpeg.
+pub fn encode(
+    input: &Path,
+    out_dir: &Path,
+    opts: &EncodeOptions,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<EncodeReport> {
+    let cfg = FfmpegConfig::discover(opts.tools.ffmpeg.as_deref())?;
+    let x264 = opts.tools.x264.clone();
+    let mut factory = |path: &Path, l: &LayoutParams| -> Result<Box<dyn VideoWriter>> {
+        Ok(Box::new(FfmpegWriter::create(
+            &cfg, path, l.width, l.height, l.fps, &x264,
+        )?))
+    };
+    encode_with(input, out_dir, opts, &mut factory, progress, cancel)
+}
+
+/// Encode with a caller-supplied writer factory (tests, other backends).
+pub fn encode_with(
+    input: &Path,
+    out_dir: &Path,
+    opts: &EncodeOptions,
+    factory: &mut WriterFactory<'_>,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<EncodeReport> {
+    validate(opts)?;
+    let io_err = |source| Error::IoPath {
+        path: input.to_path_buf(),
+        source,
+    };
+    let meta = std::fs::metadata(input).map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(Error::InvalidInput(format!(
+            "{} is not a regular file",
+            input.display()
+        )));
+    }
+    let file_len = meta.len();
+
+    // 1. Hash.
+    let sha256 = hash_file(input, file_len, progress, cancel)?;
+
+    // 2. Codec and layout.
+    let layout_params = resolve_layout(opts)?;
+    let codec = make_codec(&opts.codec, &layout_params)?;
+    let layout = Layout::new(&layout_params, codec.tile_size())?;
+    let slots = layout.slots();
+
+    // 3. FEC plan.
+    let symbol_size = symbol_size_for(codec.tile_capacity())?;
+    let plan = FecPlan::new(
+        file_len,
+        symbol_size,
+        opts.max_block_bytes,
+        opts.repair_permille,
+    )?;
+    let total_packets = plan.total_packets();
+    if total_packets > u64::from(u32::MAX) {
+        return Err(Error::InvalidInput(
+            "file needs more than 2^32 packets; use a larger codec capacity".into(),
+        ));
+    }
+
+    // 4. Set identity and manifest. One video per encode until M8.
+    let video_count: u16 = 1;
+    let settings = settings_bytes(
+        &opts.codec,
+        &layout_params,
+        symbol_size,
+        opts.repair_permille,
+        opts.max_block_bytes,
+        video_count,
+    )?;
+    let set_id = compute_set_id(&sha256, &settings);
+    let videos: Vec<VideoPlan> = vec![VideoPlan {
+        index: 0,
+        first_seq: 0,
+        last_seq: (total_packets - 1) as u32,
+    }];
+    let file_info = file_info(input, &meta, file_len, sha256, opts.no_name);
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        set_id,
+        created_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        file: file_info.clone(),
+        codec: opts.codec.clone(),
+        layout: layout_params.clone(),
+        fec: plan.params(),
+        videos: videos.clone(),
+    };
+
+    // Output paths; refuse to overwrite before doing any heavy work.
+    let stem = output_stem(input, opts.no_name, &set_id);
+    let paths: Vec<PathBuf> = videos
+        .iter()
+        .map(|v| out_dir.join(video_file_name(&stem, v.index, video_count)))
+        .collect();
+    if !opts.force
+        && let Some(p) = paths.iter().find(|p| p.exists())
+    {
+        return Err(Error::InvalidInput(format!(
+            "{} already exists (use force to overwrite)",
+            p.display()
+        )));
+    }
+
+    // 5. Packets into the spool, in transmission order (SPEC §7.4, §7.6).
+    let spool = build_spool(input, &plan, out_dir, progress, cancel)?;
+
+    // 6. Manifest pictures (SPEC §6.4).
+    let (mcodec, mlayout) = manifest_codec(&layout_params)?;
+    let max_body = mcodec.tile_capacity() - RECORD_OVERHEAD;
+    let parts = manifest.to_parts(max_body)?;
+    let manifest_parts = parts.len();
+
+    // 7. Videos.
+    let mut outputs = Vec::new();
+    for (video, path) in videos.iter().zip(&paths) {
+        cancel.check()?;
+        progress.event(Event::VideoStarted {
+            index: Some(video.index),
+            path: path.clone(),
+        });
+        let mpics = manifest_pictures(
+            &parts,
+            &set_id,
+            video.index,
+            video_count,
+            mcodec.as_ref(),
+            &mlayout,
+        )?;
+        let job = VideoJob {
+            path,
+            video,
+            video_count,
+            set_id,
+            layout_params: &layout_params,
+            layout: &layout,
+            codec: codec.as_ref(),
+            spool: &spool,
+            slots,
+            manifest_pics: &mpics,
+            opts,
+        };
+        outputs.push(write_video(&job, factory, progress, cancel)?);
+    }
+
+    let total_secs: f64 = outputs.iter().map(|o| o.duration_secs).sum();
+    Ok(EncodeReport {
+        set_id: hex(&set_id),
+        file: file_info,
+        codec: opts.codec.clone(),
+        layout: layout_params,
+        tile_capacity: codec.tile_capacity(),
+        symbol_size,
+        source_blocks: plan.num_blocks() as u16,
+        source_symbols: plan.total_source_symbols(),
+        repair_symbols: plan.total_repair_symbols(),
+        packets: total_packets,
+        manifest_parts,
+        videos: outputs,
+        payload_bytes_per_sec: if total_secs > 0.0 {
+            file_len as f64 / total_secs
+        } else {
+            0.0
+        },
+    })
+}
+
+fn validate(opts: &EncodeOptions) -> Result<()> {
+    let l = &opts.layout;
+    if l.fps == 0 || l.repeat == 0 {
+        return Err(Error::InvalidInput(
+            "fps and repeat must be at least 1".into(),
+        ));
+    }
+    for (name, v) in [
+        ("lead-in", opts.lead_in_secs),
+        ("manifest interval", opts.manifest_interval_secs),
+        ("lead-out", opts.lead_out_secs),
+    ] {
+        if !v.is_finite() || v < 0.0 {
+            return Err(Error::InvalidInput(format!("{name} must be >= 0 seconds")));
+        }
+    }
+    Ok(())
+}
+
+/// Fill in the tile grid: `(1, 1)` for the grid codec, all that fit for QR
+/// when `(0, 0)` was given.
+fn resolve_layout(opts: &EncodeOptions) -> Result<LayoutParams> {
+    let mut l = opts.layout.clone();
+    match opts.codec {
+        CodecParams::Grid { .. } => l.tiles = (1, 1),
+        CodecParams::Qr { .. } => {
+            if l.tiles == (0, 0) {
+                let probe = make_codec(&opts.codec, &l)?;
+                l.tiles = max_tiles(l.width, l.height, probe.tile_size());
+                if l.tiles.0 == 0 || l.tiles.1 == 0 {
+                    return Err(Error::InvalidInput(format!(
+                        "a QR tile doesn't fit in {}x{}",
+                        l.width, l.height
+                    )));
+                }
+            }
+        }
+    }
+    Ok(l)
+}
+
+fn hash_file(
+    input: &Path,
+    len: u64,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<[u8; 32]> {
+    progress.event(Event::StageStarted {
+        stage: Stage::Hashing,
+        total: Some(len),
+    });
+    let mut f = File::open(input).map_err(|source| Error::IoPath {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut done = 0u64;
+    loop {
+        cancel.check()?;
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        done += n as u64;
+        progress.event(Event::Progress {
+            stage: Stage::Hashing,
+            done,
+            total: Some(len),
+        });
+    }
+    progress.event(Event::StageFinished {
+        stage: Stage::Hashing,
+    });
+    Ok(h.finalize().into())
+}
+
+fn file_info(
+    input: &Path,
+    meta: &std::fs::Metadata,
+    size: u64,
+    sha256: [u8; 32],
+    no_name: bool,
+) -> FileInfo {
+    if no_name {
+        return FileInfo {
+            name: None,
+            size,
+            sha256,
+            modified_unix: None,
+            unix_mode: None,
+        };
+    }
+    let name = input
+        .file_name()
+        .map(|n| crate::sanitize::sanitize_file_name(&n.to_string_lossy()));
+    let modified_unix = meta
+        .modified()
+        .ok()
+        .map(|t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        });
+    #[cfg(unix)]
+    let unix_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let unix_mode = None;
+    FileInfo {
+        name,
+        size,
+        sha256,
+        modified_unix,
+        unix_mode,
+    }
+}
+
+/// Fixed-size packet records addressed by sequence number (SPEC §7.6): in
+/// memory for small sets, otherwise a temporary file in the output folder.
+enum Spool {
+    Memory(Vec<u8>),
+    File(tempfile::NamedTempFile),
+}
+
+struct PacketSpool {
+    store: Spool,
+    packet_len: usize,
+}
+
+impl PacketSpool {
+    fn new(total_packets: u64, packet_len: usize, memory_limit: u64, dir: &Path) -> Result<Self> {
+        let bytes = total_packets * packet_len as u64;
+        let store = if bytes <= memory_limit {
+            Spool::Memory(vec![0u8; bytes as usize])
+        } else {
+            let f = tempfile::Builder::new()
+                .prefix(".df2v-spool-")
+                .tempfile_in(dir)
+                .map_err(|source| Error::IoPath {
+                    path: dir.to_path_buf(),
+                    source,
+                })?;
+            f.as_file().set_len(bytes)?;
+            Spool::File(f)
+        };
+        Ok(PacketSpool { store, packet_len })
+    }
+
+    fn put(&mut self, seq: u64, packet: &[u8]) -> Result<()> {
+        debug_assert_eq!(packet.len(), self.packet_len);
+        let off = seq * self.packet_len as u64;
+        match &mut self.store {
+            Spool::Memory(v) => {
+                let o = off as usize;
+                v[o..o + packet.len()].copy_from_slice(packet);
+            }
+            Spool::File(f) => {
+                let f = f.as_file_mut();
+                f.seek(SeekFrom::Start(off))?;
+                f.write_all(packet)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Packets `first..first + count`, concatenated.
+    fn get_range(&self, first: u64, count: usize) -> Result<Vec<u8>> {
+        let off = first * self.packet_len as u64;
+        let len = count * self.packet_len;
+        match &self.store {
+            Spool::Memory(v) => Ok(v[off as usize..off as usize + len].to_vec()),
+            Spool::File(f) => {
+                let mut file = f.as_file();
+                file.seek(SeekFrom::Start(off))?;
+                let mut buf = vec![0u8; len];
+                file.read_exact(&mut buf)?;
+                Ok(buf)
+            }
+        }
+    }
+}
+
+fn build_spool(
+    input: &Path,
+    plan: &FecPlan,
+    dir: &Path,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<PacketSpool> {
+    let order = plan.transmission_order();
+    // seq_of[block][index] = position in the transmission order.
+    let mut seq_of: Vec<Vec<u32>> = (0..plan.num_blocks())
+        .map(|b| vec![0; plan.block_packets(b) as usize])
+        .collect();
+    for (seq, r) in order.iter().enumerate() {
+        seq_of[r.block as usize][r.index as usize] = seq as u32;
+    }
+    drop(order);
+
+    let total = plan.num_blocks() as u64;
+    progress.event(Event::StageStarted {
+        stage: Stage::Fec,
+        total: Some(total),
+    });
+    let mut spool = PacketSpool::new(plan.total_packets(), plan.packet_len(), 64 << 20, dir)?;
+    let mut f = File::open(input).map_err(|source| Error::IoPath {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    for (b, seqs) in seq_of.iter().enumerate() {
+        cancel.check()?;
+        let range = plan.block_byte_range(b);
+        let mut data = vec![0u8; (range.end - range.start) as usize];
+        f.seek(SeekFrom::Start(range.start))?;
+        f.read_exact(&mut data)?;
+        let packets = encode_block(plan, b, &data)?;
+        for (i, p) in packets.iter().enumerate() {
+            spool.put(u64::from(seqs[i]), p)?;
+        }
+        progress.event(Event::Progress {
+            stage: Stage::Fec,
+            done: b as u64 + 1,
+            total: Some(total),
+        });
+    }
+    progress.event(Event::StageFinished { stage: Stage::Fec });
+    Ok(spool)
+}
+
+/// One full cycle of manifest pictures: parts spread over the slots, every
+/// slot filled (parts repeat if there are fewer parts than slots).
+fn manifest_pictures(
+    parts: &[Vec<u8>],
+    set_id: &[u8; 8],
+    video_index: u16,
+    video_count: u16,
+    codec: &dyn crate::codec::FrameCodec,
+    layout: &Layout,
+) -> Result<Vec<GrayImage>> {
+    let tiles: Vec<GrayImage> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, body)| {
+            let rec = FrameRecord {
+                kind: FrameKind::Manifest,
+                flags: 0,
+                set_id: *set_id,
+                seq: i as u32,
+                video_index,
+                video_count,
+                body: body.clone(),
+            }
+            .encode()?;
+            codec.render(&rec)
+        })
+        .collect::<Result<_>>()?;
+    let slots = layout.slots();
+    let pictures = tiles.len().div_ceil(slots);
+    (0..pictures)
+        .map(|p| {
+            let picked: Vec<GrayImage> = (0..slots)
+                .map(|s| tiles[(p * slots + s) % tiles.len()].clone())
+                .collect();
+            layout.compose(&picked)
+        })
+        .collect()
+}
+
+struct VideoJob<'a> {
+    path: &'a Path,
+    video: &'a VideoPlan,
+    video_count: u16,
+    set_id: [u8; 8],
+    layout_params: &'a LayoutParams,
+    layout: &'a Layout,
+    codec: &'a dyn crate::codec::FrameCodec,
+    spool: &'a PacketSpool,
+    slots: usize,
+    manifest_pics: &'a [GrayImage],
+    opts: &'a EncodeOptions,
+}
+
+/// Deletes a partial output file unless disarmed.
+struct RemoveOnDrop<'a>(Option<&'a Path>);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// A video writer that shows each picture `repeat` times.
+struct Out<'a> {
+    writer: Box<dyn VideoWriter>,
+    repeat: u32,
+    pictures: u64,
+    manifest: &'a [GrayImage],
+}
+
+impl Out<'_> {
+    fn put(&mut self, pic: &GrayImage) -> Result<()> {
+        for _ in 0..self.repeat {
+            self.writer.write_frame(pic)?;
+        }
+        self.pictures += 1;
+        Ok(())
+    }
+
+    /// `count` manifest pictures, cycling through the full set.
+    fn manifest_run(&mut self, count: u64) -> Result<()> {
+        let m = self.manifest;
+        for i in 0..count {
+            self.put(&m[(i % m.len() as u64) as usize])?;
+        }
+        Ok(())
+    }
+}
+
+/// Pictures rendered in parallel per batch.
+const RENDER_BATCH: usize = 32;
+
+fn write_video(
+    job: &VideoJob<'_>,
+    factory: &mut WriterFactory<'_>,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<OutputVideo> {
+    let l = job.layout_params;
+    let pictures_for = |secs: f64| (secs * f64::from(l.fps) / f64::from(l.repeat)).ceil() as u64;
+    let cycle = job.manifest_pics.len() as u64;
+    let lead_in = pictures_for(job.opts.lead_in_secs).max(cycle);
+    let lead_out = pictures_for(job.opts.lead_out_secs).max(cycle);
+    let interval = pictures_for(job.opts.manifest_interval_secs).max(1);
+
+    let mut guard = RemoveOnDrop(Some(job.path));
+    let mut out = Out {
+        writer: factory(job.path, l)?,
+        repeat: l.repeat,
+        pictures: 0,
+        manifest: job.manifest_pics,
+    };
+
+    out.manifest_run(lead_in)?;
+
+    let first = u64::from(job.video.first_seq);
+    let last = u64::from(job.video.last_seq);
+    let count = last - first + 1;
+    let data_pictures = count.div_ceil(job.slots as u64);
+    progress.event(Event::StageStarted {
+        stage: Stage::Writing,
+        total: Some(data_pictures),
+    });
+    let mut done = 0u64;
+    let mut since_manifest = 0u64;
+    while done < data_pictures {
+        cancel.check()?;
+        let batch = (data_pictures - done).min(RENDER_BATCH as u64);
+        let seq0 = first + done * job.slots as u64;
+        let seq_end = (seq0 + batch * job.slots as u64).min(last + 1);
+        let raw = job.spool.get_range(seq0, (seq_end - seq0) as usize)?;
+        let plen = job.spool.packet_len;
+        let pics: Vec<GrayImage> = (0..batch as usize)
+            .into_par_iter()
+            .map(|p| -> Result<GrayImage> {
+                let s0 = seq0 + (p * job.slots) as u64;
+                let s1 = (s0 + job.slots as u64).min(seq_end);
+                let tiles = (s0..s1)
+                    .map(|seq| {
+                        let i = (seq - seq0) as usize;
+                        let rec = FrameRecord {
+                            kind: FrameKind::Packet,
+                            flags: 0,
+                            set_id: job.set_id,
+                            seq: seq as u32,
+                            video_index: job.video.index,
+                            video_count: job.video_count,
+                            body: raw[i * plen..(i + 1) * plen].to_vec(),
+                        }
+                        .encode()?;
+                        job.codec.render(&rec)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                job.layout.compose(&tiles)
+            })
+            .collect::<Result<_>>()?;
+        for pic in &pics {
+            if since_manifest == interval {
+                out.manifest_run(cycle)?;
+                since_manifest = 0;
+            }
+            out.put(pic)?;
+            since_manifest += 1;
+        }
+        done += batch;
+        progress.event(Event::Progress {
+            stage: Stage::Writing,
+            done,
+            total: Some(data_pictures),
+        });
+    }
+
+    out.manifest_run(lead_out)?;
+    let pictures = out.pictures;
+    out.writer.finish()?;
+    guard.0 = None;
+    progress.event(Event::StageFinished {
+        stage: Stage::Writing,
+    });
+
+    let frames = pictures * u64::from(l.repeat);
+    Ok(OutputVideo {
+        index: job.video.index,
+        path: job.path.to_path_buf(),
+        pictures,
+        frames,
+        duration_secs: frames as f64 / f64::from(l.fps),
+        bytes: std::fs::metadata(job.path).ok().map(|m| m.len()),
+    })
+}

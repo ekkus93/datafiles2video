@@ -51,26 +51,26 @@ Milestones are in order; each one should end with passing tests.
 - [x] Clean up child processes on errors and cancellation
 
 ## M5: Single-video pipeline
-- [ ] `encode`: hash → FEC → order → manifest → lead-in / periodic manifest / lead-out → render → write (§4.1, §6.4)
-- [ ] Manifest frames always QR with fixed settings; data frames use the chosen codec (§6.4)
-- [ ] `Decoder::new`, `add_video`, `status`, `finish` (§4.2, §12.1)
-- [ ] Parallel detection with a bounded queue (§10.3)
-- [ ] Discard repeated frame records by sequence number (§9.2)
-- [ ] Write to a temporary file, check SHA-256, then rename; `--force` rule (§13.4)
-- [ ] Record modified time and Unix mode on encode; restore on decode unless `--no-restore-metadata` (§6.5)
-- [ ] `--no-name`: omit name/metadata from the manifest, generic video and output names (§6.5)
-- [ ] `inspect` (§12.1)
-- [ ] Integration test: encode → decode through ffmpeg with no recompression
+- [x] `encode`: hash → FEC → order → manifest → lead-in / periodic manifest / lead-out → render → write (§4.1, §6.4)
+- [x] Manifest frames always QR with fixed settings; data frames use the chosen codec (§6.4)
+- [x] `Decoder::new`, `add_video`, `status`, `finish` (§4.2, §12.1)
+- [x] Parallel detection with a bounded queue (§10.3)
+- [x] Discard repeated frame records by sequence number (§9.2)
+- [x] Write to a temporary file, check SHA-256, then rename; `--force` rule (§13.4)
+- [x] Record modified time and Unix mode on encode; restore on decode unless `--no-restore-metadata` (§6.5)
+- [x] `--no-name`: omit name/metadata from the manifest, generic video and output names (§6.5)
+- [x] `inspect` (§12.1)
+- [x] Integration test: encode → decode through ffmpeg with no recompression
 
 ## M5b: Grid codec (in parallel with M5)
 - [x] `CodecParams::Grid` and `reed-solomon` dependency (§8.3.1)
-- [ ] `GridCodec::new`, capacity calculation (§8.3.1, §8.3.4)
-- [ ] Cell layout: margin, corner finders, timing and calibration border (§8.3.2)
-- [ ] 2-level and 4-level (Gray-coded) cells (§8.3.3)
-- [ ] Reed-Solomon codewords with interleaving (§8.3.4)
-- [ ] Decoding: rescale, locate finders, map cells, sample, calibrate, correct (§8.3.5)
-- [ ] Tests: clean round trip; blur, JPEG, rescale, noise, small shifts (§15)
-- [ ] Degradation sweep and timing; results in `docs/notes/grid-eval.md`
+- [x] `GridCodec::new`, capacity calculation (§8.3.1, §8.3.4)
+- [x] Cell layout: margin, corner finders, timing and calibration border (§8.3.2)
+- [x] 2-level and 4-level (Gray-coded) cells (§8.3.3)
+- [x] Reed-Solomon codewords with interleaving (§8.3.4)
+- [x] Decoding: rescale, locate finders, map cells, sample, calibrate, correct (§8.3.5)
+- [x] Tests: clean round trip; blur, JPEG, rescale, noise, small shifts (§15)
+- [x] Degradation sweep and timing; results in `docs/notes/grid-eval.md`
 
 ## M6: CLI
 - [ ] `clap` command definitions for `encode`, `decode`, `status`, `inspect`, `simulate` (§13.1)

@@ -344,6 +344,13 @@ Large files are processed one source block at a time, so memory use is about
 one block, not the whole file. The largest block size is configurable
 (default 64 MiB).
 
+Because frames interleave blocks (§7.4) but blocks are encoded one at a time,
+packets go through a **spool**: every packet has the same length, so each is
+written at `seq × packet_len` as its block is encoded, and the video writer
+then reads the spool in sequence order. Sets up to 64 MiB of packets spool in
+memory; larger ones use a temporary file in the output folder (about the file
+size plus repair overhead), deleted when encoding ends.
+
 ---
 
 ## 8. Frame codecs
@@ -638,16 +645,28 @@ pub fn encode(
     cancel: &CancelToken,
 ) -> Result<EncodeReport>;
 
-pub struct Decoder { /* holds manifest, per-block RaptorQ decoders, stats */ }
+// Same, with a caller-supplied video writer factory (tests, other backends).
+pub fn encode_with(input, out_dir, opts, factory: &mut WriterFactory, progress, cancel)
+    -> Result<EncodeReport>;
+
+pub struct Decoder { /* manifest, per-block RaptorQ decoders, stats, partial output */ }
 impl Decoder {
+    // DecodeOptions holds the output path (-o) or output folder, force,
+    // restore_metadata, threads.
     pub fn new(opts: DecodeOptions) -> Result<Self>;
-    pub fn open_work_dir(dir: &Path, opts: DecodeOptions) -> Result<Self>;   // resume
+    pub fn open_work_dir(dir: &Path, opts: DecodeOptions) -> Result<Self>;   // resume (M8)
     pub fn add_video(&mut self, video: &Path, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<AddVideoReport>;
+    pub fn add_video_with(&mut self, reader: Box<dyn VideoReader + Send>, path: &Path, progress, cancel) -> Result<AddVideoReport>;
     pub fn status(&self) -> DecodeStatus;
-    pub fn finish(self, out: &Path) -> Result<DecodeReport>;
+    pub fn finish(self, progress: &dyn ProgressSink) -> Result<DecodeReport>;
 }
 
+// Rebuilt blocks are written straight into a temporary file next to the
+// output as they're decoded; `finish` verifies the SHA-256, renames it into
+// place and restores metadata.
+
 pub fn inspect(video: &Path, opts: &InspectOptions, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<InspectReport>;
+pub fn inspect_with(reader: Box<dyn VideoReader + Send>, opts, progress, cancel) -> Result<InspectReport>;
 
 pub fn simulate(input: &Path, opts: &SimulateOptions, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<SimulateReport>;
 ```

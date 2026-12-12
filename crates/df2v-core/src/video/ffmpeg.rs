@@ -350,7 +350,7 @@ pub fn transcode<S: AsRef<OsStr>>(
 // ---------------------------------------------------------------------------
 
 /// H.264 encoder settings (SPEC §10.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct X264Settings {
     /// Constant rate factor, 0..=51. Default 16.
     pub crf: u8,
