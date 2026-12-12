@@ -518,6 +518,7 @@ dependencies = [
  "ctrlc",
  "df2v-core",
  "indicatif",
+ "serde",
  "serde_json",
 ]
 
