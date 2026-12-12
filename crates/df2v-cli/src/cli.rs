@@ -41,7 +41,7 @@ pub struct GlobalOpts {
     #[arg(long, global = true, value_name = "PATH")]
     pub ffmpeg: Option<PathBuf>,
 
-    /// Worker threads for decoding (default: all cores)
+    /// Worker threads for encoding and decoding (default: all cores)
     #[arg(
         long,
         global = true,

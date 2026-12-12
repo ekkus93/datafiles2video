@@ -84,11 +84,11 @@ const MAX_STASHED_FRAMES: usize = 32;
 /// Incremental decoder: feed it videos in any order, then `finish`.
 pub struct Decoder {
     opts: DecodeOptions,
-    st: State,
+    pub(super) st: State,
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     assembler: ManifestAssembler,
     assembler_set: Option<[u8; 8]>,
     manifest: Option<Manifest>,
@@ -199,11 +199,11 @@ impl Decoder {
                     collect_err = Some(e);
                     break;
                 }
-                if det.tiles.is_empty()
-                    && !had_codec
-                    && let Some(f) = det.frame
+                if let Some(f) = det.frame
+                    && let Err(e) = self.st.returned_frame(f, &self.opts, &mut video_index)
                 {
-                    self.st.stash(f);
+                    collect_err = Some(e);
+                    break;
                 }
                 if !had_codec && self.st.data_codec.is_some() {
                     *data_codec.write().expect("codec lock") = self.st.data_codec.clone();
@@ -502,6 +502,28 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// A worker found nothing in `frame` without knowing the data codec. If
+    /// the codec has become known since, read the frame with it now;
+    /// otherwise keep it for later. (Checking the collector's state alone
+    /// would drop frames that raced with the manifest.)
+    pub(super) fn returned_frame(
+        &mut self,
+        frame: GrayImage,
+        opts: &DecodeOptions,
+        video_index: &mut Option<u16>,
+    ) -> Result<()> {
+        match self.data_codec.clone() {
+            Some(codec) => {
+                let tiles = codec.detect(&frame);
+                self.absorb(&tiles, opts, video_index)
+            }
+            None => {
+                self.stash(frame);
+                Ok(())
+            }
+        }
     }
 
     fn stash(&mut self, frame: GrayImage) {

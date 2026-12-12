@@ -469,3 +469,32 @@ fn bench_1080p_round_trip() {
         );
     }
 }
+
+/// Regression: a grid frame a worker returned (no codec yet) must be read
+/// even if the manifest arrived in the meantime.
+#[test]
+fn frame_returned_after_manifest_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Rng(14).bytes(2_000);
+    let input = write_input(dir.path(), "a.bin", &data);
+    let (er, frames) = encode_mem(&input, dir.path(), &grid_opts()).unwrap();
+    let all = frames_of(&frames[0]);
+    let grid = make_codec(&er.codec, &er.layout).unwrap();
+    let (data_frames, manifest_frames): (Vec<_>, Vec<_>) =
+        all.into_iter().partition(|f| !grid.detect(f).is_empty());
+    assert!(!data_frames.is_empty() && !manifest_frames.is_empty());
+
+    let mut dec = decoder(&fresh_out(dir.path()));
+    feed(&mut dec, manifest_frames);
+    assert!(dec.status().manifest_found);
+    let opts = DecodeOptions::default();
+    let mut vi = None;
+    for f in data_frames {
+        dec.st.returned_frame(f, &opts, &mut vi).unwrap();
+    }
+    assert!(dec.status().complete);
+    assert_eq!(
+        std::fs::read(dec.finish(&NoProgress).unwrap().path).unwrap(),
+        data
+    );
+}

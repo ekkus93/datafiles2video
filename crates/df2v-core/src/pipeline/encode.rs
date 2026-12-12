@@ -42,6 +42,9 @@ pub struct EncodeOptions {
     pub no_name: bool,
     /// Overwrite existing output videos.
     pub force: bool,
+    /// Rendering threads; `None` = rayon's global pool (all cores).
+    #[serde(default)]
+    pub threads: Option<usize>,
     pub tools: VideoToolOptions,
 }
 
@@ -57,6 +60,7 @@ impl Default for EncodeOptions {
             lead_out_secs: 1.0,
             no_name: false,
             force: false,
+            threads: None,
             tools: VideoToolOptions::default(),
         }
     }
@@ -124,7 +128,27 @@ pub fn encode_with(
     progress: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<EncodeReport> {
+    encode_inner(input, out_dir, opts, factory, progress, cancel)
+}
+
+fn encode_inner(
+    input: &Path,
+    out_dir: &Path,
+    opts: &EncodeOptions,
+    factory: &mut WriterFactory<'_>,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<EncodeReport> {
     validate(opts)?;
+    let pool = match opts.threads {
+        Some(n) => Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n.max(1))
+                .build()
+                .map_err(|e| Error::InvalidInput(format!("thread pool: {e}")))?,
+        ),
+        None => None,
+    };
     let io_err = |source| Error::IoPath {
         path: input.to_path_buf(),
         source,
@@ -246,6 +270,7 @@ pub fn encode_with(
             slots,
             manifest_pics: &mpics,
             opts,
+            pool: pool.as_ref(),
         };
         outputs.push(write_video(&job, factory, progress, cancel)?);
     }
@@ -555,6 +580,8 @@ struct VideoJob<'a> {
     slots: usize,
     manifest_pics: &'a [GrayImage],
     opts: &'a EncodeOptions,
+    /// Rendering pool when `threads` was set; otherwise the global pool.
+    pool: Option<&'a rayon::ThreadPool>,
 }
 
 /// Deletes a partial output file unless disarmed.
@@ -638,30 +665,36 @@ fn write_video(
         let seq_end = (seq0 + batch * job.slots as u64).min(last + 1);
         let raw = job.spool.get_range(seq0, (seq_end - seq0) as usize)?;
         let plen = job.spool.packet_len;
-        let pics: Vec<GrayImage> = (0..batch as usize)
-            .into_par_iter()
-            .map(|p| -> Result<GrayImage> {
-                let s0 = seq0 + (p * job.slots) as u64;
-                let s1 = (s0 + job.slots as u64).min(seq_end);
-                let tiles = (s0..s1)
-                    .map(|seq| {
-                        let i = (seq - seq0) as usize;
-                        let rec = FrameRecord {
-                            kind: FrameKind::Packet,
-                            flags: 0,
-                            set_id: job.set_id,
-                            seq: seq as u32,
-                            video_index: job.video.index,
-                            video_count: job.video_count,
-                            body: raw[i * plen..(i + 1) * plen].to_vec(),
-                        }
-                        .encode()?;
-                        job.codec.render(&rec)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                job.layout.compose(&tiles)
-            })
-            .collect::<Result<_>>()?;
+        let render = || -> Result<Vec<GrayImage>> {
+            (0..batch as usize)
+                .into_par_iter()
+                .map(|p| -> Result<GrayImage> {
+                    let s0 = seq0 + (p * job.slots) as u64;
+                    let s1 = (s0 + job.slots as u64).min(seq_end);
+                    let tiles = (s0..s1)
+                        .map(|seq| {
+                            let i = (seq - seq0) as usize;
+                            let rec = FrameRecord {
+                                kind: FrameKind::Packet,
+                                flags: 0,
+                                set_id: job.set_id,
+                                seq: seq as u32,
+                                video_index: job.video.index,
+                                video_count: job.video_count,
+                                body: raw[i * plen..(i + 1) * plen].to_vec(),
+                            }
+                            .encode()?;
+                            job.codec.render(&rec)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    job.layout.compose(&tiles)
+                })
+                .collect::<Result<_>>()
+        };
+        let pics = match job.pool {
+            Some(p) => p.install(render)?,
+            None => render()?,
+        };
         for pic in &pics {
             if since_manifest == interval {
                 out.manifest_run(cycle)?;

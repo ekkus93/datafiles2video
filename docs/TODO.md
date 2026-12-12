@@ -73,12 +73,13 @@ Milestones are in order; each one should end with passing tests.
 - [x] Degradation sweep and timing; results in `docs/notes/grid-eval.md`
 
 ## M6: CLI
-- [ ] `clap` command definitions for `encode`, `decode`, `status`, `inspect`, `simulate` (§13.1)
-- [ ] Shared options: `--json`, `-q`, `-v`, `--ffmpeg`, `--threads` (§13.2)
-- [ ] `indicatif` progress display built on `ProgressSink`
-- [ ] Exit codes (§13.3)
-- [ ] Ctrl-C triggers `CancelToken` (`ctrlc` crate); exit code 130
-- [ ] Human-readable reports, plus JSON output
+- [x] `clap` command definitions for `encode`, `decode`, `status`, `inspect` (§13.1); `status`/`--work-dir` and multi-video flags return "not implemented (M8)"
+- [ ] `simulate` command (after M7 lands)
+- [x] Shared options: `--json`, `-q`, `-v`, `--ffmpeg`, `--threads` (§13.2)
+- [x] `indicatif` progress display built on `ProgressSink`
+- [x] Exit codes (§13.3)
+- [x] Ctrl-C triggers `CancelToken` (`ctrlc` crate); exit code 130
+- [x] Human-readable reports, plus JSON output
 
 ## M7: Simulation
 - [ ] Profile table: `clean`, `yt-1080p-avc`, `yt-1080p-vp9`, `yt-720p`, `harsh` (§11.2)

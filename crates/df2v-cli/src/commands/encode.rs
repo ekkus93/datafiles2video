@@ -115,6 +115,7 @@ pub fn build_options(a: &EncodeArgs, g: &GlobalOpts) -> Result<EncodeOptions> {
     o.no_name = a.no_name;
     o.force = a.force;
     o.tools.ffmpeg = g.ffmpeg.clone();
+    o.threads = g.threads.map(usize::from);
     if let Some(c) = a.crf {
         o.tools.x264.crf = c;
     }

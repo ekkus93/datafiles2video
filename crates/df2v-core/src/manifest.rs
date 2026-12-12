@@ -16,6 +16,7 @@ pub struct Manifest {
     /// Must stay the first field so versions can be sniffed (SPEC §6.2).
     pub format_version: u16,
     pub tool_version: String,
+    #[serde(with = "hex8")]
     pub set_id: [u8; 8],
     pub created_unix: u64,
     pub file: FileInfo,
@@ -25,6 +26,42 @@ pub struct Manifest {
     pub videos: Vec<VideoPlan>,
 }
 
+/// Byte arrays as hex strings in human-readable formats (JSON), raw bytes in
+/// binary ones (postcard, so the manifest format is unchanged).
+macro_rules! hex_array {
+    ($name:ident, $n:expr) => {
+        mod $name {
+            use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+            pub fn serialize<S: Serializer>(b: &[u8; $n], s: S) -> Result<S::Ok, S::Error> {
+                if s.is_human_readable() {
+                    s.serialize_str(&crate::pipeline::hex(b))
+                } else {
+                    b.serialize(s)
+                }
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; $n], D::Error> {
+                if !d.is_human_readable() {
+                    return <[u8; $n]>::deserialize(d);
+                }
+                let text = String::deserialize(d)?;
+                if text.len() != 2 * $n || !text.is_ascii() {
+                    return Err(D::Error::custom(format!("expected {} hex digits", 2 * $n)));
+                }
+                let mut out = [0u8; $n];
+                for (i, byte) in out.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)
+                        .map_err(|_| D::Error::custom("invalid hex digit"))?;
+                }
+                Ok(out)
+            }
+        }
+    };
+}
+hex_array!(hex8, 8);
+hex_array!(hex32, 32);
+
 /// Original file description (SPEC §6.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
@@ -32,6 +69,7 @@ pub struct FileInfo {
     /// `None` when encoded with `--no-name` (SPEC §6.5).
     pub name: Option<String>,
     pub size: u64,
+    #[serde(with = "hex32")]
     pub sha256: [u8; 32],
     /// Last-modified time, seconds since the Unix epoch (may be negative).
     pub modified_unix: Option<i64>,
@@ -249,6 +287,16 @@ mod tests {
     fn round_trip() {
         let m = sample(3);
         assert_eq!(Manifest::from_bytes(&m.to_bytes().unwrap()).unwrap(), m);
+    }
+
+    #[test]
+    fn json_uses_hex_for_hashes() {
+        let m = sample(1);
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(json["set_id"], "0909090909090909");
+        assert_eq!(json["file"]["sha256"], "ab".repeat(32));
+        let back: Manifest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, m);
     }
 
     #[test]
