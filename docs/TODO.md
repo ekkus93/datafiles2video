@@ -25,30 +25,30 @@ Milestones are in order; each one should end with passing tests.
 - [x] `FileInfo` metadata: optional name, modified time, Unix mode (§6.1, §6.5)
 
 ## M2: FEC layer
-- [ ] `fec` module wrapping `raptorq` (§7)
-  - [ ] Plan source blocks from file size, symbol size, and largest block size (§7.6)
-  - [ ] Make source and repair packets, one block at a time
-  - [ ] Transmission order: round-robin across blocks, repair symbols spread evenly (§7.4)
-  - [ ] Per-block decoders that report received and needed counts
-- [ ] `--survive-lost-videos` repair calculation (§7.5)
-- [ ] Tests: random loss below the limit rebuilds; heavy loss reports "incomplete" rather than failing badly; property tests with `proptest`
+- [x] `fec` module wrapping `raptorq` (§7)
+  - [x] Plan source blocks from file size, symbol size, and largest block size (§7.6)
+  - [x] Make source and repair packets, one block at a time
+  - [x] Transmission order: round-robin across blocks, repair symbols spread evenly (§7.4)
+  - [x] Per-block decoders that report received and needed counts
+- [x] `--survive-lost-videos` repair calculation (§7.5)
+- [x] Tests: random loss below the limit rebuilds; heavy loss reports "incomplete" rather than failing badly; property tests with `proptest`
 
 ## M3: QR codec
-- [ ] `FrameCodec` trait (§8.1)
-- [ ] `QrCodec` rendering with `qrcode` (byte mode, version, ECC, module size, quiet zone) (§8.2)
-- [ ] `QrCodec` detection with `rqrr`, several codes per picture
-- [ ] `tile_capacity` table for each version and ECC level
-- [ ] Tests: clean round trip; blur, JPEG compression, scaling, noise (§15)
-- [ ] Compare `rqrr` and `rxing` on damaged images; write down the result (§17 Q2)
+- [x] `FrameCodec` trait (§8.1)
+- [x] `QrCodec` rendering with `qrcode` (byte mode, version, ECC, module size, quiet zone) (§8.2)
+- [x] `QrCodec` detection with `rqrr`, several codes per picture
+- [x] `tile_capacity` table for each version and ECC level
+- [x] Tests: clean round trip; blur, JPEG compression, scaling, noise (§15)
+- [x] Compare `rqrr` and `rxing` on damaged images; write down the result (§17 Q2): see `docs/notes/qr-decoder-eval.md`
 
 ## M4: Layout and video I/O
-- [ ] `layout` module: arrange tiles in a frame, white background, margins (§9.1)
-- [ ] `video` module traits `VideoWriter` / `VideoReader` (§10.4) and an in-memory version for tests
-- [ ] Find ffmpeg and ffprobe, check the version, `--ffmpeg` / `DF2V_FFMPEG` (§10.1)
-- [ ] ffmpeg writer: raw gray frames to stdin, H.264 settings (§10.2)
-- [ ] ffmpeg reader: raw gray frames from stdout; ffprobe for size and frame count (§10.3)
-- [ ] Capture the end of ffmpeg's stderr for `FfmpegFailed` errors
-- [ ] Clean up child processes on errors and cancellation
+- [x] `layout` module: arrange tiles in a frame, white background, margins (§9.1)
+- [x] `video` module traits `VideoWriter` / `VideoReader` (§10.4) and an in-memory version for tests
+- [x] Find ffmpeg and ffprobe, check the version, `--ffmpeg` / `DF2V_FFMPEG` (§10.1)
+- [x] ffmpeg writer: raw gray frames to stdin, H.264 settings (§10.2)
+- [x] ffmpeg reader: raw gray frames from stdout; ffprobe for size and frame count (§10.3)
+- [x] Capture the end of ffmpeg's stderr for `FfmpegFailed` errors
+- [x] Clean up child processes on errors and cancellation
 
 ## M5: Single-video pipeline
 - [ ] `encode`: hash → FEC → order → manifest → lead-in / periodic manifest / lead-out → render → write (§4.1, §6.4)
