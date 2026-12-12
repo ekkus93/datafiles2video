@@ -11,6 +11,7 @@ use crate::progress::CliProgress;
 pub mod decode;
 pub mod encode;
 pub mod inspect;
+pub mod simulate;
 
 /// Everything a command needs besides its own arguments.
 pub struct Ctx {

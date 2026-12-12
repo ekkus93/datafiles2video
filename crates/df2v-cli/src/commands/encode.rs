@@ -5,12 +5,12 @@ use df2v_core::params::{CodecParams, QrEcc};
 use df2v_core::pipeline::{EncodeOptions, EncodeReport, encode};
 
 use super::Ctx;
-use crate::cli::{CodecArg, EccArg, EncodeArgs, GlobalOpts};
+use crate::cli::{CodecArg, EccArg, EncodeArgs, EncodeSettings, GlobalOpts};
 use crate::error::{NotImplemented, usage};
 use crate::units::{format_duration, format_size};
 
 /// Multi-video splitting is milestone M8; only single-video settings pass.
-pub fn reject_multi_video(a: &EncodeArgs) -> Result<()> {
+pub fn reject_multi_video(a: &EncodeSettings) -> Result<()> {
     let not_yet = |what: &str| Err(anyhow::Error::new(NotImplemented(what.to_string())));
     if a.max_duration.is_some() {
         return not_yet("--max-duration");
@@ -28,7 +28,7 @@ pub fn reject_multi_video(a: &EncodeArgs) -> Result<()> {
 }
 
 /// Map the command-line arguments to library options.
-pub fn build_options(a: &EncodeArgs, g: &GlobalOpts) -> Result<EncodeOptions> {
+pub fn build_options(a: &EncodeSettings, g: &GlobalOpts) -> Result<EncodeOptions> {
     reject_multi_video(a)?;
     let mut o = EncodeOptions::default();
 
@@ -126,7 +126,7 @@ pub fn build_options(a: &EncodeArgs, g: &GlobalOpts) -> Result<EncodeOptions> {
 }
 
 pub fn run(a: EncodeArgs, ctx: &Ctx) -> Result<()> {
-    let opts = build_options(&a, &ctx.global)?;
+    let opts = build_options(&a.settings, &ctx.global)?;
     std::fs::create_dir_all(&a.output)
         .with_context(|| format!("creating output folder {}", a.output.display()))?;
     let report = encode(&a.file, &a.output, &opts, &ctx.progress, &ctx.cancel)
@@ -197,7 +197,7 @@ mod tests {
 
     fn build(extra: &[&str]) -> Result<EncodeOptions> {
         let (a, g) = args(extra);
-        build_options(&a, &g)
+        build_options(&a.settings, &g)
     }
 
     #[test]

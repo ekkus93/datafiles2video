@@ -28,6 +28,18 @@ impl std::fmt::Display for NotImplemented {
 
 impl std::error::Error for NotImplemented {}
 
+/// `simulate` ran, but the file didn't survive some profile (exit code 3).
+#[derive(Debug)]
+pub struct SimulationFailed(pub String);
+
+impl std::fmt::Display for SimulationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SimulationFailed {}
+
 pub const EXIT_GENERAL: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_INCOMPLETE: u8 = 3;
@@ -39,6 +51,9 @@ pub fn exit_code(err: &anyhow::Error) -> u8 {
     for cause in err.chain() {
         if cause.is::<UsageError>() {
             return EXIT_USAGE;
+        }
+        if cause.is::<SimulationFailed>() {
+            return EXIT_INCOMPLETE;
         }
         if let Some(core) = cause.downcast_ref::<CoreError>() {
             return match core {

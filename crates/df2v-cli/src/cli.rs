@@ -61,6 +61,70 @@ pub enum Command {
     Inspect(InspectArgs),
     /// Show the progress of a work directory (not implemented yet)
     Status(StatusArgs),
+    /// Round-trip a file through YouTube-like recompression and report how
+    /// well it survives
+    Simulate(SimulateArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SimulateArgs {
+    /// File to encode and round-trip
+    #[arg(required_unless_present = "list_profiles")]
+    pub file: Option<PathBuf>,
+
+    /// Recompression profile to test; repeatable (default: all but slow ones)
+    #[arg(long = "profile", value_name = "NAME")]
+    pub profiles: Vec<String>,
+
+    /// List the available profiles and exit
+    #[arg(long)]
+    pub list_profiles: bool,
+
+    /// Try every combination of the --sweep-* values and rank them
+    #[arg(long)]
+    pub sweep: bool,
+
+    /// Grid block sizes to sweep, e.g. 3,4,5
+    #[arg(long, value_name = "LIST", value_delimiter = ',', requires = "sweep")]
+    pub sweep_block_px: Vec<u32>,
+
+    /// Grid levels to sweep, e.g. 2,4
+    #[arg(long, value_name = "LIST", value_delimiter = ',', requires = "sweep")]
+    pub sweep_levels: Vec<u8>,
+
+    /// Grid Reed-Solomon parity values to sweep, e.g. 32,64
+    #[arg(long, value_name = "LIST", value_delimiter = ',', requires = "sweep")]
+    pub sweep_parity: Vec<u8>,
+
+    /// QR versions to sweep, e.g. 30,40
+    #[arg(long, value_name = "LIST", value_delimiter = ',', requires = "sweep")]
+    pub sweep_qr_version: Vec<u8>,
+
+    /// QR error-correction levels to sweep, e.g. M,Q
+    #[arg(
+        long,
+        value_name = "LIST",
+        value_delimiter = ',',
+        value_enum,
+        ignore_case = true,
+        requires = "sweep"
+    )]
+    pub sweep_qr_ecc: Vec<EccArg>,
+
+    /// QR module sizes to sweep, e.g. 4,5,6
+    #[arg(long, value_name = "LIST", value_delimiter = ',', requires = "sweep")]
+    pub sweep_module_px: Vec<u32>,
+
+    /// Repeat counts to sweep, e.g. 1,2
+    #[arg(long, value_name = "LIST", value_delimiter = ',', requires = "sweep")]
+    pub sweep_repeat: Vec<u32>,
+
+    /// Folder for temporary files (default: the system temp folder)
+    #[arg(long, value_name = "DIR")]
+    pub temp_dir: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub settings: EncodeSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -103,6 +167,13 @@ pub struct EncodeArgs {
     #[arg(short, long, value_name = "DIR", default_value = ".")]
     pub output: PathBuf,
 
+    #[command(flatten)]
+    pub settings: EncodeSettings,
+}
+
+/// Encoding settings shared by `encode` and `simulate`.
+#[derive(Debug, Clone, Args)]
+pub struct EncodeSettings {
     /// Frame codec (default: qr)
     #[arg(long, value_enum)]
     pub codec: Option<CodecArg>,
@@ -330,12 +401,12 @@ mod tests {
         let Command::Encode(e) = cli.command else {
             panic!("not encode")
         };
-        assert_eq!(e.codec, Some(CodecArg::Grid));
-        assert_eq!(e.resolution, Some(ResolutionArg::P2160));
-        assert_eq!(e.repair, Some(125));
-        assert_eq!(e.grid_levels, Some(4));
-        assert_eq!(e.qr_ecc, Some(EccArg::Q));
-        assert!(e.no_name);
+        assert_eq!(e.settings.codec, Some(CodecArg::Grid));
+        assert_eq!(e.settings.resolution, Some(ResolutionArg::P2160));
+        assert_eq!(e.settings.repair, Some(125));
+        assert_eq!(e.settings.grid_levels, Some(4));
+        assert_eq!(e.settings.qr_ecc, Some(EccArg::Q));
+        assert!(e.settings.no_name);
     }
 
     #[test]
@@ -344,8 +415,8 @@ mod tests {
         let Command::Encode(e) = cli.command else {
             panic!()
         };
-        assert_eq!(e.max_duration, Some(5400.0));
-        assert_eq!(e.max_size, Some(2 << 30));
+        assert_eq!(e.settings.max_duration, Some(5400.0));
+        assert_eq!(e.settings.max_size, Some(2 << 30));
     }
 
     #[test]
@@ -369,7 +440,9 @@ mod tests {
             &["encode"][..],
             &["decode"],
             &["status"],
-            &["simulate", "f"],
+            &["simulate"],
+            &["simulate", "f", "--sweep-levels", "2,4"],
+            &["simulate", "f", "--sweep", "--sweep-qr-ecc", "Z"],
             &["encode", "f", "--codec", "png"],
             &["encode", "f", "--resolution", "720p"],
             &["encode", "f", "--resolution", "1080p", "--width", "640"],

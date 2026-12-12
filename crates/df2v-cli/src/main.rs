@@ -42,6 +42,7 @@ fn run(command: Command, ctx: &Ctx) -> Result<()> {
         Command::Decode(a) => commands::decode::run(a, ctx),
         Command::Inspect(a) => commands::inspect::run(a, ctx),
         Command::Status(_) => Err(anyhow::Error::new(NotImplemented("status".into()))),
+        Command::Simulate(a) => commands::simulate::run(a, ctx),
     }
 }
 

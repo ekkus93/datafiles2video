@@ -74,7 +74,7 @@ Milestones are in order; each one should end with passing tests.
 
 ## M6: CLI
 - [x] `clap` command definitions for `encode`, `decode`, `status`, `inspect` (§13.1); `status`/`--work-dir` and multi-video flags return "not implemented (M8)"
-- [ ] `simulate` command (after M7 lands)
+- [x] `simulate` command (after M7 lands)
 - [x] Shared options: `--json`, `-q`, `-v`, `--ffmpeg`, `--threads` (§13.2)
 - [x] `indicatif` progress display built on `ProgressSink`
 - [x] Exit codes (§13.3)
@@ -82,12 +82,12 @@ Milestones are in order; each one should end with passing tests.
 - [x] Human-readable reports, plus JSON output
 
 ## M7: Simulation
-- [ ] Profile table: `clean`, `yt-1080p-avc`, `yt-1080p-vp9`, `yt-720p`, `harsh` (§11.2)
-- [ ] `simulate`: encode → recompress → decode → compare (§11.1)
-- [ ] Statistics, including recovery margin and throughput (§11.4)
-- [ ] `--sweep` across module size, ECC level, repeat count; print a table
-- [ ] Integration test with the `yt-1080p-avc` profile on a small fixture
-- [ ] Run sweeps; choose QR and grid defaults; update §8.2 and §8.3 with the results (§17 Q1, Q6)
+- [x] Profile table: `clean`, `yt-1080p-avc`, `yt-1080p-vp9`, `yt-720p`, `harsh` (§11.2)
+- [x] `simulate`: encode → recompress → decode → compare (§11.1)
+- [x] Statistics, including recovery margin and throughput (§11.4)
+- [x] `--sweep` across module size, ECC level, repeat count; print a table
+- [x] Integration test with the `yt-1080p-avc` profile on a small fixture
+- [x] Run sweeps (`docs/notes/simulation-results.md`); [ ] choose QR and grid defaults; update §8.2 and §8.3 with the results (§17 Q1, Q6)
 - [ ] Make the grid the default codec once it beats QR (§8)
 
 ## M8: Multiple videos and resuming
