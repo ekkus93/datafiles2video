@@ -48,11 +48,17 @@ yt-dlp -f 'bv*[vcodec^=av01]' -o 'g4-1080/yt-av1.%(ext)s' <URL>   # if offered
 
 ## 4. Decode and compare
 
+Each downloaded file is compared with the `.bin` of its own folder:
+
 ```sh
-for f in g4-1080/yt-*; do
-  ffprobe -v error -show_entries stream=codec_name,width,height,bit_rate:format=bit_rate -of compact "$f"
-  ../../target/release/df2v --json decode "$f" -o "$f.out" --force > "$f.json"; echo "$f exit $?"
-  cmp g4-1080/g4-1080.bin "$f.out" && echo "$f identical"
+for d in g4-1080 g6-1080 g8-1080 g4l4-1080 qr-1080 g4-2160 g8-2160; do
+  for f in $d/yt-*; do
+    [ -f "$f" ] || continue
+    ffprobe -v error -show_entries stream=codec_name,width,height,bit_rate:format=bit_rate -of compact "$f"
+    ../../target/release/df2v --json --stats decode "$f" -o "$f.out" --force > "$f.json"; echo "$f exit $?"
+    cmp "$d/$d.bin" "$f.out" && echo "$f identical"
+    rm -f "$f.out"
+  done
 done
 ```
 
