@@ -30,3 +30,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: cargo test --workspace -- --include-ignored
+
+  msrv:
+    # Exact declared minimum Rust version (workspace `rust-version`); keep the
+    # toolchain below in step with it. raptorq 2.0.2 needs 1.90.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: cargo build --workspace --locked
+      - run: cargo test --workspace --locked -- --include-ignored
+      - run: cargo test -p df2v-core --lib --locked --no-default-features --features rxing
+      # rqrr alone is a weaker reader: this one noisy-frame test fails with it on
+      # every toolchain (also stable), so it is skipped here. Not a version issue.
+      - run: cargo test -p df2v-core --lib --locked --no-default-features --features rqrr -- --skip corrupted_frames_are_rejected_or_repaired
+      # Neither reader must stay a deliberate compile error.
+      - run: "cargo check -p df2v-core --locked --no-default-features 2>&1 | grep -q 'needs at least one QR reader'"

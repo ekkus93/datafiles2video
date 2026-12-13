@@ -93,7 +93,7 @@ impl FecPlan {
         max_block_bytes: u64,
         repair_permille: u16,
     ) -> Result<Self> {
-        if symbol_size == 0 || symbol_size % SYMBOL_ALIGNMENT != 0 {
+        if symbol_size == 0 || !symbol_size.is_multiple_of(SYMBOL_ALIGNMENT) {
             return Err(Error::InvalidInput(format!(
                 "symbol size {symbol_size} must be a non-zero multiple of {SYMBOL_ALIGNMENT}"
             )));
@@ -153,7 +153,7 @@ impl FecPlan {
         let oti = ObjectTransmissionInformation::deserialize(&p.oti);
         let t = oti.symbol_size();
         if t == 0
-            || t % SYMBOL_ALIGNMENT != 0
+            || !t.is_multiple_of(SYMBOL_ALIGNMENT)
             || u16::from(oti.symbol_alignment()) != SYMBOL_ALIGNMENT
         {
             return Err(Error::Fec(format!("unsupported OTI symbol layout (T={t})")));

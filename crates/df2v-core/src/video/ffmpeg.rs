@@ -395,7 +395,7 @@ impl FfmpegWriter {
         fps: u32,
         settings: &X264Settings,
     ) -> Result<()> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(Error::InvalidInput(format!(
                 "video size {width}x{height} must be even and non-zero"
             )));
