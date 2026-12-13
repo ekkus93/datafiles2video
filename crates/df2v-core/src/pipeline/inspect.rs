@@ -99,7 +99,7 @@ pub fn inspect_with(
                 manifest = Some(m);
             }
         }
-        if scanned % 30 == 0 {
+        if scanned.is_multiple_of(30) {
             progress.event(Event::Progress {
                 stage: Stage::Reading,
                 done: scanned,

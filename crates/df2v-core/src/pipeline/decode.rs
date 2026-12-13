@@ -212,7 +212,7 @@ impl Decoder {
                         break;
                     }
                 }
-                if frames_read % 30 == 0 {
+                if frames_read.is_multiple_of(30) {
                     progress.event(Event::Progress {
                         stage: Stage::Reading,
                         done: frames_read,
