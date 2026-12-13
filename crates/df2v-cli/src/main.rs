@@ -16,7 +16,7 @@ use df2v_core::CancelToken;
 
 use cli::{Cli, Command};
 use commands::Ctx;
-use error::{EXIT_CANCELLED, NotImplemented, exit_code, is_cancelled, to_exit};
+use error::{EXIT_CANCELLED, exit_code, is_cancelled, to_exit};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -41,7 +41,7 @@ fn run(command: Command, ctx: &Ctx) -> Result<()> {
         Command::Encode(a) => commands::encode::run(a, ctx),
         Command::Decode(a) => commands::decode::run(a, ctx),
         Command::Inspect(a) => commands::inspect::run(a, ctx),
-        Command::Status(_) => Err(anyhow::Error::new(NotImplemented("status".into()))),
+        Command::Status(a) => commands::status::run(a, ctx),
         Command::Simulate(a) => commands::simulate::run(a, ctx),
     }
 }

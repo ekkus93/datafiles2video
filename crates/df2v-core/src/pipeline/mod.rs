@@ -24,6 +24,7 @@ mod decode;
 mod encode;
 mod inspect;
 mod split;
+mod workdir;
 
 pub use decode::{AddVideoReport, DecodeOptions, DecodeReport, Decoder};
 pub(crate) use encode::resolve_layout;

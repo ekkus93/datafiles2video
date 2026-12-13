@@ -10,7 +10,7 @@ pub const MAGIC: [u8; 4] = *b"DF2V";
 pub const VERSION: u8 = 1;
 /// Fixed per-record overhead: 26-byte header plus 4-byte CRC (SPEC §5).
 pub const RECORD_OVERHEAD: usize = 30;
-const HEADER_LEN: usize = 26;
+pub(crate) const HEADER_LEN: usize = 26;
 
 /// What a frame record's body contains (SPEC §5, `kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

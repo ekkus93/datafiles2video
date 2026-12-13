@@ -703,6 +703,20 @@ pub fn simulate(input: &Path, opts: &SimulateOptions, progress: &dyn ProgressSin
 - With a work directory, the `Decoder` saves the manifest and every unique
   packet it has received. A later run picks up where it left off, so videos can
   be decoded over several sessions.
+- Work directory contents: `manifest.bin` (the manifest, postcard, as in the
+  videos), `packets.log` (each unique packet as its raw frame-record bytes,
+  appended in arrival order; every record has its own CRC-32, so on reopen a
+  torn or corrupt tail is dropped and the rest is kept), `index.json` (format
+  version, `set_id`, videos seen) and `.lock`. The log is fsynced after each
+  video. Only packets of the stored set are logged; duplicates are counted,
+  not stored twice. A video of another set is refused with an error.
+- The `.lock` file (created exclusively, removed on drop) keeps a second
+  process out of the folder; a lock left by a process that no longer exists
+  is taken over (Linux). `Decoder::work_dir_status(dir)` reads the folder
+  without a lock, writes nothing and needs no ffmpeg.
+- The work directory is kept after the output is written, unless
+  `clean_work_dir` (`--clean`) is set; it is then deleted only after the
+  file is written and its SHA-256 verified.
 - `DecodeStatus` includes: whether the manifest is known; the file info;
   per-block received and needed counts; videos seen and not seen; whether the
   file can be rebuilt now.
@@ -755,10 +769,11 @@ df2v encode <FILE> [-o DIR] [--codec grid|qr] [--resolution 1080p|2160p]
                    [--qr-version N] [--qr-ecc L|M|Q|H] [--module-px N]
                    [--crf N] [--preset NAME]
 
-df2v decode <VIDEO>... [-o FILE] [--work-dir DIR] [--stats] [--force]
-                       [--no-restore-metadata]
+df2v decode [<VIDEO>...] [-o FILE] [--work-dir DIR [--clean]] [--stats] [--force]
+                         [--no-restore-metadata]
 
-df2v status --work-dir DIR
+df2v status --work-dir DIR      # manifest, videos seen/missing, per-block
+                                # shortfall, can it be rebuilt now (--json: DecodeStatus)
 
 df2v inspect <VIDEO> [--frames N]        # read only the start unless --frames all
 
@@ -783,6 +798,12 @@ df2v simulate <FILE> [--profile NAME]... [--sweep] [encode options]
 | 3 | Not finished: more videos or frames needed (status is printed) |
 | 4 | Integrity failure: the file was rebuilt but the SHA-256 doesn't match |
 | 130 | Cancelled (Ctrl-C) |
+
+With `--work-dir`, `decode` adds the given videos to the work directory (not
+all of them are needed), then writes the output if the set is complete, or
+prints what is missing and exits 3. With `--work-dir` and no videos it only
+finishes from what the directory holds. `--clean` deletes the work directory
+after a verified write.
 
 ### 13.4 Output safety
 

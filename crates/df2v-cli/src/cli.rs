@@ -297,8 +297,8 @@ pub const X264_PRESETS: [&str; 10] = [
 
 #[derive(Debug, Clone, Args)]
 pub struct DecodeArgs {
-    /// Video files, in any order
-    #[arg(required = true, value_name = "VIDEO")]
+    /// Video files, in any order (optional with --work-dir: finish from what it holds)
+    #[arg(required_unless_present = "work_dir", value_name = "VIDEO")]
     pub videos: Vec<PathBuf>,
 
     /// Output file (default: the original name in --out-dir)
@@ -321,9 +321,13 @@ pub struct DecodeArgs {
     #[arg(long)]
     pub stats: bool,
 
-    /// Keep progress between runs in this folder (not implemented yet, M8)
+    /// Keep progress between runs in this folder; videos can be added over several runs
     #[arg(long, value_name = "DIR")]
     pub work_dir: Option<PathBuf>,
+
+    /// Delete the work directory after the file is written and verified
+    #[arg(long, requires = "work_dir")]
+    pub clean: bool,
 }
 
 /// `--frames` value: a count or `all`.

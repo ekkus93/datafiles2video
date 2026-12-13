@@ -66,13 +66,17 @@ fn usage_errors_exit_2() {
 }
 
 #[test]
-fn deferred_features_fail_clearly() {
-    let o = df2v(&["status", "--work-dir", "w"]);
+fn status_of_a_folder_without_progress_fails_and_decode_needs_input() {
+    let dir = scratch("status-empty");
+    let o = df2v(&["status", "--work-dir", s(&dir)]);
     assert_eq!(code(&o), 1);
-    assert!(text(&o.stderr).contains("not implemented yet (M8)"));
-    let o = df2v(&["decode", "v.mp4", "--work-dir", "w"]);
-    assert_eq!(code(&o), 1);
-    assert!(text(&o.stderr).contains("not implemented yet (M8)"));
+    assert!(text(&o.stderr).contains("not a df2v work directory"));
+    // No videos and no work directory: a usage error. --clean needs a work dir.
+    assert_eq!(code(&df2v(&["decode"])), 2);
+    assert_eq!(code(&df2v(&["decode", "v.mp4", "--clean"])), 2);
+    // A work directory and nothing in it: nothing to finish.
+    let o = df2v(&["decode", "--work-dir", s(&dir.join("wd"))]);
+    assert_eq!(code(&o), 1, "{}", text(&o.stderr));
 }
 
 #[test]
@@ -746,4 +750,120 @@ fn split_encode_decodes_in_reverse_and_reports_a_missing_video() {
         text(&o.stderr)
     );
     assert!(!out3.join("big.bin").exists());
+}
+
+#[test]
+fn work_dir_decodes_over_several_runs_and_status_reports() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("workdir");
+    let input = dir.join("big.bin");
+    let data: Vec<u8> = (0..20_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+        .collect();
+    std::fs::write(&input, &data).unwrap();
+    let (o, report) = encode_split_json(&dir.join("videos"), &input, &["--videos", "3"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let p: Vec<String> = report["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["path"].as_str().unwrap().to_string())
+        .collect();
+    let wd = dir.join("wd");
+    let out = dir.join("out");
+
+    // Run 1: the last video only. Incomplete: exit 3, work directory written.
+    let o = df2v(&["decode", &p[2], "--work-dir", s(&wd), "--out-dir", s(&out)]);
+    assert_eq!(code(&o), 3, "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("Missing videos (by number): 1, 2"));
+    assert!(!out.join("big.bin").exists());
+
+    // Status (JSON) needs no ffmpeg and reads DecodeStatus-shaped fields.
+    let o = df2v(&["--json", "status", "--work-dir", s(&wd)]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let st: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(st["manifest_found"], true);
+    assert_eq!(st["videos_expected"], 3);
+    assert_eq!(st["videos_seen"], serde_json::json!([2]));
+    assert_eq!(st["videos_missing"], serde_json::json!([0, 1]));
+    assert_eq!(st["complete"], false);
+    assert!(st["set_id"].as_str().unwrap().len() == 16);
+    assert!(st["fec"]["blocks"][0]["needed"].as_u64().unwrap() > 0);
+    assert!(st["stats"]["packets_unique"].as_u64().unwrap() > 0);
+    let o = df2v(&["status", "--work-dir", s(&wd)]);
+    assert_eq!(code(&o), 0);
+    let human = text(&o.stdout);
+    assert!(human.contains("Videos: 1 of 3 seen"), "{human}");
+    assert!(
+        human.contains("Missing videos (by number): 1, 2"),
+        "{human}"
+    );
+    assert!(human.contains("cannot be rebuilt yet"), "{human}");
+
+    // Run 2: the first video. Still incomplete. A repeat is harmless.
+    let o = df2v(&[
+        "decode",
+        &p[0],
+        &p[0],
+        "--work-dir",
+        s(&wd),
+        "--out-dir",
+        s(&out),
+    ]);
+    assert_eq!(code(&o), 3, "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("Missing videos (by number): 2"));
+
+    // Run 3: the middle video completes the set; the work directory stays.
+    let o = df2v(&["decode", &p[1], "--work-dir", s(&wd), "--out-dir", s(&out)]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), data);
+    assert!(wd.join("index.json").exists());
+    assert!(!wd.join(".lock").exists());
+
+    // Finish again from the work directory alone, no video, with --clean.
+    let out2 = dir.join("out2");
+    let o = df2v(&[
+        "decode",
+        "--work-dir",
+        s(&wd),
+        "--out-dir",
+        s(&out2),
+        "--clean",
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(out2.join("big.bin")).unwrap(), data);
+    assert!(!wd.exists(), "--clean removes the work directory");
+
+    // A work directory from one set refuses videos of another.
+    let other = dir.join("other.bin");
+    std::fs::write(&other, &data[..9_000]).unwrap();
+    let (o, r2) = encode_split_json(&dir.join("videos2"), &other, &["--videos", "2"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let q = r2["videos"][0]["path"].as_str().unwrap().to_string();
+    let wd2 = dir.join("wd2");
+    let o = df2v(&[
+        "decode",
+        &p[0],
+        "--work-dir",
+        s(&wd2),
+        "--out-dir",
+        s(&dir.join("o3")),
+    ]);
+    assert_eq!(code(&o), 3);
+    let o = df2v(&[
+        "decode",
+        &q,
+        "--work-dir",
+        s(&wd2),
+        "--out-dir",
+        s(&dir.join("o3")),
+    ]);
+    assert_eq!(code(&o), 1);
+    assert!(
+        text(&o.stderr).contains("different set"),
+        "{}",
+        text(&o.stderr)
+    );
 }

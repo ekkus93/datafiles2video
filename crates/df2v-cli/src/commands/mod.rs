@@ -12,6 +12,7 @@ pub mod decode;
 pub mod encode;
 pub mod inspect;
 pub mod simulate;
+pub mod status;
 
 /// Everything a command needs besides its own arguments.
 pub struct Ctx {

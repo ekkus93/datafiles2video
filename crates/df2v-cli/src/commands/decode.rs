@@ -6,19 +6,16 @@ use df2v_core::pipeline::{DecodeOptions, DecodeStats, DecodeStatus, Decoder};
 
 use super::Ctx;
 use crate::cli::DecodeArgs;
-use crate::error::NotImplemented;
 use crate::output::Out;
 use crate::units::{format_size, hex};
 
 pub fn build_options(a: &DecodeArgs, ctx: &Ctx) -> Result<DecodeOptions> {
-    if a.work_dir.is_some() {
-        return Err(anyhow::Error::new(NotImplemented("--work-dir".into())));
-    }
     let mut o = DecodeOptions {
         output: a.output.clone(),
         out_dir: a.out_dir.clone(),
         force: a.force,
         restore_metadata: !a.no_restore_metadata,
+        clean_work_dir: a.clean,
         threads: ctx.global.threads.map(usize::from),
         ..DecodeOptions::default()
     };
@@ -36,7 +33,11 @@ pub fn run(a: DecodeArgs, ctx: &Ctx) -> Result<()> {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating output folder {}", dir.display()))?;
     }
-    let mut dec = Decoder::new(opts)?;
+    let mut dec = match &a.work_dir {
+        Some(dir) => Decoder::open_work_dir(dir, opts)
+            .with_context(|| format!("opening work directory {}", dir.display()))?,
+        None => Decoder::new(opts)?,
+    };
     let mut last_status = None;
     for path in &a.videos {
         let r = dec
@@ -64,6 +65,9 @@ pub fn run(a: DecodeArgs, ctx: &Ctx) -> Result<()> {
                 format_size(report.file.size)
             ));
             o.info(format!("SHA-256 verified: {}", hex(&report.file.sha256)));
+            if report.work_dir_removed {
+                o.info("Work directory removed");
+            }
             o.info(if report.metadata_restored {
                 "Modified time and permissions restored"
             } else {

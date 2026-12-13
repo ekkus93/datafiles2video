@@ -11,6 +11,7 @@ use image::GrayImage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::workdir::{self, WorkDir};
 use super::{DecodeStats, DecodeStatus, VideoToolOptions, hex, make_codec, manifest_codec_params};
 use crate::codec::FrameCodec;
 use crate::codec::qr::QrCodec;
@@ -37,6 +38,9 @@ pub struct DecodeOptions {
     pub threads: Option<usize>,
     /// Packets held while the manifest is still unknown.
     pub max_early_packets: usize,
+    /// Delete the work directory after the output is written and verified
+    /// (SPEC §12.2). Ignored without a work directory.
+    pub clean_work_dir: bool,
     pub tools: VideoToolOptions,
 }
 
@@ -49,6 +53,7 @@ impl Default for DecodeOptions {
             restore_metadata: true,
             threads: None,
             max_early_packets: 4096,
+            clean_work_dir: false,
             tools: VideoToolOptions::default(),
         }
     }
@@ -74,6 +79,8 @@ pub struct DecodeReport {
     pub file: FileInfo,
     /// Modified time / permissions were restored.
     pub metadata_restored: bool,
+    /// The work directory was deleted (`clean_work_dir`).
+    pub work_dir_removed: bool,
     pub status: DecodeStatus,
 }
 
@@ -101,6 +108,10 @@ pub(super) struct State {
     data_codec: Option<Arc<dyn FrameCodec>>,
     /// Frames with nothing decoded before the data codec was known.
     stash_frames: Vec<GrayImage>,
+    /// Where progress is kept between runs, if anywhere.
+    wd: Option<WorkDir>,
+    /// Warning to deliver through the next progress sink.
+    pending_warning: Option<String>,
 }
 
 impl Decoder {
@@ -109,6 +120,47 @@ impl Decoder {
             opts,
             st: State::default(),
         })
+    }
+
+    /// Decode with progress kept in `dir` (SPEC §12.2). A new or empty folder
+    /// starts fresh; otherwise the stored manifest and packets are reloaded,
+    /// so videos can be added over several runs. A torn log tail is dropped.
+    /// Fails if another process holds the folder.
+    pub fn open_work_dir(dir: &Path, opts: DecodeOptions) -> Result<Self> {
+        let mut wd = WorkDir::open(dir)?;
+        let mut st = State::default();
+        if let Some(loaded) = workdir::load(dir)? {
+            st.start(loaded.manifest, &opts, true)?;
+            st.videos_seen.extend(loaded.videos_seen);
+            let (good, total) = workdir::scan_log(dir, |rec| st.replay(rec))?;
+            if total > good {
+                wd.truncate_log(good)?;
+                st.pending_warning = Some(format!(
+                    "work directory {}: dropped {} bytes of damaged data at the end of the packet log",
+                    dir.display(),
+                    total - good
+                ));
+            }
+        }
+        st.wd = Some(wd);
+        Ok(Decoder { opts, st })
+    }
+
+    /// Status of the work directory at `dir`, read-only: no lock is taken,
+    /// nothing is written and ffmpeg is not needed. `Error::InvalidInput` if
+    /// the folder holds no df2v progress.
+    pub fn work_dir_status(dir: &Path) -> Result<DecodeStatus> {
+        let loaded = workdir::load(dir)?.ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{} is not a df2v work directory (no progress stored yet)",
+                dir.display()
+            ))
+        })?;
+        let mut st = State::default();
+        st.start(loaded.manifest, &DecodeOptions::default(), false)?;
+        st.videos_seen.extend(loaded.videos_seen);
+        workdir::scan_log(dir, |rec| st.replay(rec))?;
+        Ok(st.status())
     }
 
     /// Current progress.
@@ -138,6 +190,7 @@ impl Decoder {
         cancel: &CancelToken,
     ) -> Result<AddVideoReport> {
         reader.set_cancel(cancel);
+        self.st.flush_warning(progress);
         progress.event(Event::VideoStarted {
             index: None,
             path: path.to_path_buf(),
@@ -149,6 +202,7 @@ impl Decoder {
         });
         let before_packets = self.st.stats.packets_unique;
         let before_tiles = self.st.stats.tiles_decoded;
+        let before_incompatible = self.st.stats.records_incompatible;
         let threads = self
             .opts
             .threads
@@ -227,10 +281,26 @@ impl Decoder {
             reader_handle.join().expect("reader thread panicked")
         });
         self.st.stash_frames.clear();
+        // Whatever happened, keep the packets gathered so far.
+        let synced = self.st.sync_work_dir();
         if let Some(e) = collect_err {
             return Err(e);
         }
         reader_result?;
+        synced?;
+        if self.st.wd.is_some()
+            && video_index.is_none()
+            && self.st.stats.records_incompatible > before_incompatible
+        {
+            return Err(Error::InvalidInput(format!(
+                "{} belongs to a different set than the work directory (set {})",
+                path.display(),
+                self.st
+                    .manifest
+                    .as_ref()
+                    .map_or_else(String::new, |m| hex(&m.set_id)),
+            )));
+        }
         self.st.stats.frames_read += frames_read;
         progress.event(Event::StageFinished {
             stage: Stage::Reading,
@@ -248,6 +318,7 @@ impl Decoder {
     /// Verify and write the output file (SPEC §13.4). Fails with
     /// `Error::Incomplete` while blocks are missing.
     pub fn finish(mut self, progress: &dyn ProgressSink) -> Result<DecodeReport> {
+        self.st.flush_warning(progress);
         let status = self.st.status();
         let manifest = match (&self.st.manifest, status.complete) {
             (Some(m), true) => m.clone(),
@@ -290,10 +361,24 @@ impl Decoder {
         drop(file);
         let metadata_restored =
             restore_metadata(&target, &manifest.file, self.opts.restore_metadata)?;
+        // The file is written and verified: only now may the work directory go.
+        let mut work_dir_removed = false;
+        if self.opts.clean_work_dir
+            && let Some(wd) = self.st.wd.take()
+        {
+            let dir = wd.dir().to_path_buf();
+            match wd.destroy() {
+                Ok(()) => work_dir_removed = true,
+                Err(e) => progress.event(Event::Warning {
+                    message: format!("could not remove work directory {}: {e}", dir.display()),
+                }),
+            }
+        }
         Ok(DecodeReport {
             path: target,
             file: manifest.file.clone(),
             metadata_restored,
+            work_dir_removed,
             status: self.st.status(),
         })
     }
@@ -409,7 +494,7 @@ impl State {
             }
             FrameKind::Packet => {
                 if self.manifest.is_some() {
-                    self.packet(&rec)?;
+                    self.packet(&rec, true)?;
                 } else if self.early.len() < opts.max_early_packets {
                     self.early.push(rec);
                 } else {
@@ -446,7 +531,11 @@ impl State {
             self.assembler = ManifestAssembler::new();
             return Ok(());
         }
-        self.start(m, opts)?;
+        self.start(m, opts, true)?;
+        if let Some(wd) = self.wd.as_mut() {
+            let manifest = self.manifest.as_ref().expect("just started");
+            wd.store_manifest(manifest, &[])?;
+        }
         // Count this record's video and replay held packets.
         self.videos_seen.insert(rec.video_index);
         video_index.get_or_insert(rec.video_index);
@@ -456,10 +545,51 @@ impl State {
         Ok(())
     }
 
-    /// The manifest is known: set up FEC, the data codec and the output file.
-    fn start(&mut self, m: Manifest, opts: &DecodeOptions) -> Result<()> {
+    fn flush_warning(&mut self, progress: &dyn ProgressSink) {
+        if let Some(message) = self.pending_warning.take() {
+            progress.event(Event::Warning { message });
+        }
+    }
+
+    /// Re-apply a stored packet (work directory reload): counted and decoded
+    /// like a new one, but not written to the log again.
+    fn replay(&mut self, rec: FrameRecord) -> Result<()> {
+        let Some(m) = &self.manifest else {
+            return Ok(());
+        };
+        if rec.kind != FrameKind::Packet
+            || rec.check_against(&m.set_id, m.videos.len() as u16).is_err()
+        {
+            return Ok(());
+        }
+        self.videos_seen.insert(rec.video_index);
+        self.packet(&rec, false)
+    }
+
+    /// Persist progress after a video (log fsync, index with videos seen).
+    fn sync_work_dir(&mut self) -> Result<()> {
+        let (Some(wd), Some(m)) = (self.wd.as_mut(), self.manifest.as_ref()) else {
+            return Ok(());
+        };
+        let seen: Vec<u16> = self.videos_seen.iter().copied().collect();
+        wd.sync(m, &seen)
+    }
+
+    /// The manifest is known: set up FEC, the data codec and (with
+    /// `with_output`) the output file.
+    fn start(&mut self, m: Manifest, opts: &DecodeOptions, with_output: bool) -> Result<()> {
         let fec = FecDecoder::new(&m.fec)?;
         let codec = make_codec(&m.codec, &m.layout)?;
+        if with_output {
+            self.partial = Some(Self::partial_file(&m, opts)?);
+        }
+        self.fec = Some(fec);
+        self.data_codec = Some(codec);
+        self.manifest = Some(m);
+        Ok(())
+    }
+
+    fn partial_file(m: &Manifest, opts: &DecodeOptions) -> Result<tempfile::NamedTempFile> {
         let dir = match &opts.output {
             Some(p) => p
                 .parent()
@@ -476,27 +606,29 @@ impl State {
                 source,
             })?;
         partial.as_file().set_len(m.file.size)?;
-        self.fec = Some(fec);
-        self.data_codec = Some(codec);
-        self.partial = Some(partial);
-        self.manifest = Some(m);
-        Ok(())
+        Ok(partial)
     }
 
-    fn packet(&mut self, rec: &FrameRecord) -> Result<()> {
+    fn packet(&mut self, rec: &FrameRecord, persist: bool) -> Result<()> {
         if !self.seen.insert(rec.seq) {
             self.stats.records_duplicate += 1;
             return Ok(());
         }
         let fec = self.fec.as_mut().expect("manifest known");
         match fec.push_packet(&rec.body) {
-            Ok(PushOutcome::BlockDecoded(b)) => {
+            Ok(outcome) => {
                 self.stats.packets_unique += 1;
-                let f = self.partial.as_mut().expect("manifest known").as_file_mut();
-                f.seek(SeekFrom::Start(b.offset))?;
-                f.write_all(&b.data)?;
+                if let PushOutcome::BlockDecoded(b) = outcome
+                    && let Some(p) = self.partial.as_mut()
+                {
+                    let f = p.as_file_mut();
+                    f.seek(SeekFrom::Start(b.offset))?;
+                    f.write_all(&b.data)?;
+                }
+                if persist && let Some(wd) = self.wd.as_mut() {
+                    wd.append(rec)?;
+                }
             }
-            Ok(_) => self.stats.packets_unique += 1,
             Err(_) => {
                 self.seen.remove(&rec.seq);
                 self.stats.records_rejected += 1;

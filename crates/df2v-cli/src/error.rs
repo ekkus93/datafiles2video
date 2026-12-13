@@ -16,18 +16,6 @@ impl std::fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-/// A feature that is planned but not built yet (exit code 1).
-#[derive(Debug)]
-pub struct NotImplemented(pub String);
-
-impl std::fmt::Display for NotImplemented {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} is not implemented yet (M8)", self.0)
-    }
-}
-
-impl std::error::Error for NotImplemented {}
-
 /// `simulate` ran, but the file didn't survive some profile (exit code 3).
 #[derive(Debug)]
 pub struct SimulationFailed(pub String);
@@ -102,10 +90,6 @@ mod tests {
         assert_eq!(exit_code(&e), 3);
         assert_eq!(exit_code(&usage("bad")), 2);
         assert_eq!(exit_code(&anyhow::anyhow!("other")), 1);
-        assert_eq!(
-            exit_code(&anyhow::Error::new(NotImplemented("x".into()))),
-            1
-        );
         assert_eq!(
             exit_code(&anyhow::Error::new(CoreError::ManifestMissing)),
             1
