@@ -753,3 +753,4 @@ fn ffmpeg_round_trip_through_staging_leaves_no_temp_files() {
 }
 
 mod cancel;
+mod split;

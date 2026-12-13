@@ -10,12 +10,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::split::{SplitPolicy, Timeline, videos_needed};
 use super::{
     VideoToolOptions, hex, make_codec, manifest_codec, output_stem, settings_bytes,
     symbol_size_for, video_file_name,
 };
 use crate::container::{FrameKind, FrameRecord, RECORD_OVERHEAD, compute_set_id};
-use crate::fec::{FecPlan, encode_block};
+use crate::fec::{DEFAULT_SURVIVE_MARGIN, FecPlan, encode_block, plan_survive_lost_videos};
 use crate::layout::{Layout, max_tiles};
 use crate::manifest::{FORMAT_VERSION, FileInfo, Manifest, VideoPlan};
 use crate::params::{CodecParams, LayoutParams};
@@ -35,6 +36,13 @@ pub struct EncodeOptions {
     pub repair_permille: u16,
     /// Largest RaptorQ source block, in bytes (SPEC §7.6).
     pub max_block_bytes: u64,
+    /// How the packets are divided into videos (SPEC §9.4).
+    #[serde(default)]
+    pub split: SplitPolicy,
+    /// Raise the repair ratio so the file can be rebuilt even if any this many
+    /// whole videos are missing; 0 = off (SPEC §7.5).
+    #[serde(default)]
+    pub survive_lost_videos: u16,
     pub lead_in_secs: f64,
     pub manifest_interval_secs: f64,
     pub lead_out_secs: f64,
@@ -55,6 +63,8 @@ impl Default for EncodeOptions {
             layout: LayoutParams::default(),
             repair_permille: 150,
             max_block_bytes: 64 << 20,
+            split: SplitPolicy::default(),
+            survive_lost_videos: 0,
             lead_in_secs: 2.0,
             manifest_interval_secs: 10.0,
             lead_out_secs: 1.0,
@@ -187,46 +197,145 @@ fn encode_inner(
     let layout = Layout::new(&layout_params, codec.tile_size())?;
     let slots = layout.slots();
 
-    // 3. FEC plan.
+    // 3. Manifest sizing, FEC plan and the split into videos. The repair
+    // ratio, the video count and the manifest size depend on each other, so
+    // they are settled together (SPEC §7.5, §9.4).
     let symbol_size = symbol_size_for(codec.tile_capacity())?;
-    let plan = FecPlan::new(
+    let (mcodec, mlayout) = manifest_codec(&layout_params)?;
+    let max_body = mcodec.tile_capacity() - RECORD_OVERHEAD;
+    let created_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_info = file_info(input, &meta, file_len, sha256, opts.no_name);
+    let timeline_for = |nv: u64, plan: &crate::fec::FecPlan| -> Result<Timeline> {
+        // Worst-case sequence numbers keep the estimate on the safe side.
+        let probe: Vec<VideoPlan> = (0..nv)
+            .map(|i| VideoPlan {
+                index: i.min(u64::from(u16::MAX)) as u16,
+                first_seq: u32::MAX,
+                last_seq: u32::MAX,
+            })
+            .collect();
+        let m = Manifest {
+            format_version: FORMAT_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            set_id: [0xff; 8],
+            created_unix,
+            file: file_info.clone(),
+            codec: opts.codec.clone(),
+            layout: layout_params.clone(),
+            fec: plan.params(),
+            videos: probe,
+        };
+        let parts = m.to_parts(max_body)?.len();
+        let cycle = parts.div_ceil(mlayout.slots()) as u64;
+        Ok(Timeline::new(
+            &layout_params,
+            slots,
+            opts.lead_in_secs,
+            opts.lead_out_secs,
+            opts.manifest_interval_secs,
+            cycle,
+        ))
+    };
+    let video_limit_secs = opts.split.limit_secs(&layout_params);
+    let failure = std::cell::RefCell::new(None);
+    let videos_for = |total: u64| -> u32 {
+        let r = (|| -> Result<u64> {
+            let secs = match (&opts.split, video_limit_secs) {
+                (SplitPolicy::Videos { count }, _) => return Ok(u64::from(*count)),
+                (_, Some(secs)) => secs,
+                (_, None) => unreachable!("limits always give seconds"),
+            };
+            // More videos mean a longer manifest; iterate until it settles.
+            let probe_plan = FecPlan::new(file_len, symbol_size, opts.max_block_bytes, 0)?;
+            let mut nv = 1u64;
+            loop {
+                let t = timeline_for(nv, &probe_plan)?;
+                let budget = t.packet_budget_for_secs(secs, layout_params.fps);
+                let need = videos_needed(total, budget)?;
+                if need <= nv {
+                    return Ok(nv);
+                }
+                if need > u64::from(u16::MAX) {
+                    return Err(Error::InvalidInput(format!(
+                        "the file needs {need} videos; at most {} are supported",
+                        u16::MAX
+                    )));
+                }
+                nv = need;
+            }
+        })();
+        match r {
+            Ok(n) => n as u32,
+            Err(e) => {
+                failure.borrow_mut().get_or_insert(e);
+                1
+            }
+        }
+    };
+    let survive = usize::from(opts.survive_lost_videos);
+    let margin = if survive > 0 {
+        DEFAULT_SURVIVE_MARGIN
+    } else {
+        0
+    };
+    let sp = plan_survive_lost_videos(
         file_len,
         symbol_size,
         opts.max_block_bytes,
         opts.repair_permille,
-    )?;
+        survive,
+        margin,
+        videos_for,
+    );
+    if let Some(e) = failure.into_inner() {
+        return Err(e);
+    }
+    let sp = sp?;
+    let plan = sp.plan;
     let total_packets = plan.total_packets();
     if total_packets > u64::from(u32::MAX) {
         return Err(Error::InvalidInput(
             "file needs more than 2^32 packets; use a larger codec capacity".into(),
         ));
     }
+    if u64::from(sp.num_videos) > total_packets || sp.num_videos > u32::from(u16::MAX) {
+        return Err(Error::InvalidInput(format!(
+            "cannot split {total_packets} packets into {} videos",
+            sp.num_videos
+        )));
+    }
+    let video_count = sp.num_videos as u16;
+    let timeline = timeline_for(u64::from(video_count), &plan)?;
+    let repair_permille = plan.repair_permille();
 
-    // 4. Set identity and manifest. One video per encode until M8.
-    let video_count: u16 = 1;
+    // 4. Set identity and manifest.
     let settings = settings_bytes(
         &opts.codec,
         &layout_params,
         symbol_size,
-        opts.repair_permille,
+        repair_permille,
         opts.max_block_bytes,
         video_count,
     )?;
     let set_id = compute_set_id(&sha256, &settings);
-    let videos: Vec<VideoPlan> = vec![VideoPlan {
-        index: 0,
-        first_seq: 0,
-        last_seq: (total_packets - 1) as u32,
-    }];
-    let file_info = file_info(input, &meta, file_len, sha256, opts.no_name);
+    let videos: Vec<VideoPlan> = sp
+        .videos
+        .iter()
+        .enumerate()
+        .map(|(i, r)| VideoPlan {
+            index: i as u16,
+            first_seq: r.start as u32,
+            last_seq: (r.end - 1) as u32,
+        })
+        .collect();
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         set_id,
-        created_unix: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
+        created_unix,
         file: file_info.clone(),
         codec: opts.codec.clone(),
         layout: layout_params.clone(),
@@ -253,42 +362,51 @@ fn encode_inner(
     let spool = build_spool(input, &plan, out_dir, progress, cancel)?;
 
     // 6. Manifest pictures (SPEC §6.4).
-    let (mcodec, mlayout) = manifest_codec(&layout_params)?;
-    let max_body = mcodec.tile_capacity() - RECORD_OVERHEAD;
     let parts = manifest.to_parts(max_body)?;
     let manifest_parts = parts.len();
 
     // 7. Videos.
-    let mut outputs = Vec::new();
-    for (video, path) in videos.iter().zip(&paths) {
-        cancel.check()?;
-        progress.event(Event::VideoStarted {
-            index: Some(video.index),
-            path: path.clone(),
-        });
-        let mpics = manifest_pictures(
-            &parts,
-            &set_id,
-            video.index,
-            video_count,
-            mcodec.as_ref(),
-            &mlayout,
-        )?;
-        let job = VideoJob {
-            path,
-            video,
-            video_count,
-            set_id,
-            layout_params: &layout_params,
-            layout: &layout,
-            codec: codec.as_ref(),
-            spool: &spool,
-            slots,
-            manifest_pics: &mpics,
-            opts,
-            pool: pool.as_ref(),
-        };
-        outputs.push(write_video(&job, factory, progress, cancel)?);
+    let mut outputs: Vec<OutputVideo> = Vec::new();
+    let written = (|| -> Result<()> {
+        for (video, path) in videos.iter().zip(&paths) {
+            cancel.check()?;
+            progress.event(Event::VideoStarted {
+                index: Some(video.index),
+                path: path.clone(),
+            });
+            let mpics = manifest_pictures(
+                &parts,
+                &set_id,
+                video.index,
+                video_count,
+                mcodec.as_ref(),
+                &mlayout,
+            )?;
+            let job = VideoJob {
+                path,
+                video,
+                video_count,
+                set_id,
+                layout_params: &layout_params,
+                layout: &layout,
+                codec: codec.as_ref(),
+                spool: &spool,
+                slots,
+                manifest_pics: &mpics,
+                timeline,
+                opts,
+                pool: pool.as_ref(),
+            };
+            outputs.push(write_video(&job, factory, progress, cancel)?);
+        }
+        Ok(())
+    })();
+    if let Err(e) = written {
+        // A partial set is of no use: remove the videos already published.
+        for o in &outputs {
+            let _ = std::fs::remove_file(&o.path);
+        }
+        return Err(e);
     }
 
     let total_secs: f64 = outputs.iter().map(|o| o.duration_secs).sum();
@@ -597,6 +715,7 @@ struct VideoJob<'a> {
     spool: &'a PacketSpool,
     slots: usize,
     manifest_pics: &'a [GrayImage],
+    timeline: Timeline,
     opts: &'a EncodeOptions,
     /// Rendering pool when `threads` was set; otherwise the global pool.
     pool: Option<&'a rayon::ThreadPool>,
@@ -711,11 +830,14 @@ fn write_video(
     cancel: &CancelToken,
 ) -> Result<OutputVideo> {
     let l = job.layout_params;
-    let pictures_for = |secs: f64| (secs * f64::from(l.fps) / f64::from(l.repeat)).ceil() as u64;
-    let cycle = job.manifest_pics.len() as u64;
-    let lead_in = pictures_for(job.opts.lead_in_secs).max(cycle);
-    let lead_out = pictures_for(job.opts.lead_out_secs).max(cycle);
-    let interval = pictures_for(job.opts.manifest_interval_secs).max(1);
+    let t = &job.timeline;
+    debug_assert_eq!(t.cycle, job.manifest_pics.len() as u64);
+    let (cycle, lead_in, lead_out, interval) = (
+        job.manifest_pics.len() as u64,
+        t.lead_in,
+        t.lead_out,
+        t.interval,
+    );
 
     // Owned staging file; removed on drop unless published.
     let stage = stage_path(job.path)?;

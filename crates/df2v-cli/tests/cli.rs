@@ -67,9 +67,6 @@ fn usage_errors_exit_2() {
 
 #[test]
 fn deferred_features_fail_clearly() {
-    let o = df2v(&["encode", "f", "--max-size", "1G"]);
-    assert_eq!(code(&o), 1);
-    assert!(text(&o.stderr).contains("not implemented yet (M8)"));
     let o = df2v(&["status", "--work-dir", "w"]);
     assert_eq!(code(&o), 1);
     assert!(text(&o.stderr).contains("not implemented yet (M8)"));
@@ -639,4 +636,114 @@ mod cancellation {
         assert_eq!(code, 130, "{err}");
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
     }
+}
+
+fn encode_split_json(dir: &Path, input: &Path, extra: &[&str]) -> (Output, serde_json::Value) {
+    let mut args = vec![
+        "--json",
+        "encode",
+        s(input),
+        "-o",
+        s(dir),
+        "--codec",
+        "grid",
+        "--width",
+        "640",
+        "--height",
+        "640",
+        "--fps",
+        "10",
+    ];
+    args.extend_from_slice(extra);
+    let o = df2v(&args);
+    let report = serde_json::from_slice(&o.stdout).unwrap_or(serde_json::Value::Null);
+    (o, report)
+}
+
+#[test]
+fn videos_conflicting_with_limits_is_a_usage_error() {
+    for extra in [["--max-size", "1G"], ["--max-duration", "10m"]] {
+        let o = df2v(&["encode", "f", "--videos", "2", extra[0], extra[1]]);
+        assert_eq!(code(&o), 2, "{extra:?}");
+    }
+}
+
+#[test]
+fn split_encode_decodes_in_reverse_and_reports_a_missing_video() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("split");
+    let input = dir.join("big.bin");
+    let data: Vec<u8> = (0..20_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+        .collect();
+    std::fs::write(&input, &data).unwrap();
+
+    // Three videos with --survive-lost-videos 1.
+    let videos = dir.join("videos");
+    let (o, report) = encode_split_json(
+        &videos,
+        &input,
+        &["--videos", "3", "--survive-lost-videos", "1"],
+    );
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let paths: Vec<PathBuf> = report["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| PathBuf::from(v["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(paths.len(), 3);
+    let names: Vec<_> = paths
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "big.df2v.01of03.mp4",
+            "big.df2v.02of03.mp4",
+            "big.df2v.03of03.mp4"
+        ]
+    );
+
+    // All three, reversed.
+    let out = dir.join("out");
+    let o = df2v(&[
+        "decode",
+        s(&paths[2]),
+        s(&paths[1]),
+        s(&paths[0]),
+        "--out-dir",
+        s(&out),
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), data);
+
+    // Middle video missing: K = 1 still rebuilds.
+    let out2 = dir.join("out2");
+    let o = df2v(&["decode", s(&paths[2]), s(&paths[0]), "--out-dir", s(&out2)]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(out2.join("big.bin")).unwrap(), data);
+
+    // Without --survive-lost-videos a missing video means exit 3.
+    let plain = dir.join("plain");
+    let (o, report) = encode_split_json(&plain, &input, &["--videos", "3"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let p: Vec<String> = report["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["path"].as_str().unwrap().to_string())
+        .collect();
+    let out3 = dir.join("out3");
+    let o = df2v(&["decode", &p[0], &p[2], "--out-dir", s(&out3)]);
+    assert_eq!(code(&o), 3, "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("Missing videos"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(!out3.join("big.bin").exists());
 }

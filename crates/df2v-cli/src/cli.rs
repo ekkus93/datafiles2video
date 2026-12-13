@@ -258,19 +258,19 @@ pub struct EncodeSettings {
     #[arg(long, value_name = "SECS", hide = true, value_parser = parse_secs)]
     pub manifest_interval: Option<f64>,
 
-    /// Number of whole videos that may be lost (needs multi-video, M8)
+    /// Make the file rebuildable even if this many whole videos are lost
     #[arg(long, value_name = "K")]
     pub survive_lost_videos: Option<u16>,
 
-    /// Longest video, e.g. 90s, 45m, 1h30m (needs multi-video, M8)
+    /// Longest video, e.g. 90s, 45m, 1h30m (default 60m)
     #[arg(long, value_name = "DUR", value_parser = units::parse_duration, conflicts_with = "videos")]
     pub max_duration: Option<f64>,
 
-    /// Largest video, e.g. 500M, 2G (needs multi-video, M8)
+    /// Largest video, e.g. 500M, 2G (approximate: judged from an estimated bitrate)
     #[arg(long, value_name = "SIZE", value_parser = units::parse_size, conflicts_with = "videos")]
     pub max_size: Option<u64>,
 
-    /// Split into exactly N videos (needs multi-video, M8 unless 1)
+    /// Split into exactly N videos
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     pub videos: Option<u16>,
 }

@@ -2,34 +2,15 @@
 
 use anyhow::{Context, Result};
 use df2v_core::params::{CodecParams, QrEcc};
-use df2v_core::pipeline::{EncodeOptions, EncodeReport, encode};
+use df2v_core::pipeline::{EncodeOptions, EncodeReport, SplitPolicy, encode};
 
 use super::Ctx;
 use crate::cli::{CodecArg, EccArg, EncodeArgs, EncodeSettings, GlobalOpts};
-use crate::error::{NotImplemented, usage};
+use crate::error::usage;
 use crate::units::{format_duration, format_size};
-
-/// Multi-video splitting is milestone M8; only single-video settings pass.
-pub fn reject_multi_video(a: &EncodeSettings) -> Result<()> {
-    let not_yet = |what: &str| Err(anyhow::Error::new(NotImplemented(what.to_string())));
-    if a.max_duration.is_some() {
-        return not_yet("--max-duration");
-    }
-    if a.max_size.is_some() {
-        return not_yet("--max-size");
-    }
-    if a.videos.is_some_and(|n| n > 1) {
-        return not_yet("--videos greater than 1");
-    }
-    if a.survive_lost_videos.is_some_and(|k| k > 0) {
-        return not_yet("--survive-lost-videos");
-    }
-    Ok(())
-}
 
 /// Map the command-line arguments to library options.
 pub fn build_options(a: &EncodeSettings, g: &GlobalOpts) -> Result<EncodeOptions> {
-    reject_multi_video(a)?;
     let mut o = EncodeOptions::default();
 
     let grid = a.codec != Some(CodecArg::Qr);
@@ -112,6 +93,17 @@ pub fn build_options(a: &EncodeSettings, g: &GlobalOpts) -> Result<EncodeOptions
     o.lead_in_secs = a.lead_in.unwrap_or(o.lead_in_secs);
     o.lead_out_secs = a.lead_out.unwrap_or(o.lead_out_secs);
     o.manifest_interval_secs = a.manifest_interval.unwrap_or(o.manifest_interval_secs);
+    // clap rejects --videos together with a limit (exit 2); with none of
+    // them the library default (60 minutes) applies.
+    if let Some(count) = a.videos {
+        o.split = SplitPolicy::Videos { count };
+    } else if a.max_duration.is_some() || a.max_size.is_some() {
+        o.split = SplitPolicy::Limits {
+            max_duration_secs: a.max_duration,
+            max_size_bytes: a.max_size,
+        };
+    }
+    o.survive_lost_videos = a.survive_lost_videos.unwrap_or(0);
     o.no_name = a.no_name;
     o.force = a.force;
     o.tools.ffmpeg = g.ffmpeg.clone();
@@ -289,17 +281,55 @@ mod tests {
     }
 
     #[test]
-    fn multi_video_options_are_deferred() {
+    fn split_options_map_to_the_policy() {
+        assert_eq!(build(&[]).unwrap().split, SplitPolicy::default());
+        assert_eq!(
+            build(&["--videos", "3"]).unwrap().split,
+            SplitPolicy::Videos { count: 3 }
+        );
+        let limits = |d, b| SplitPolicy::Limits {
+            max_duration_secs: d,
+            max_size_bytes: b,
+        };
+        assert_eq!(
+            build(&["--max-duration", "10m"]).unwrap().split,
+            limits(Some(600.0), None)
+        );
+        assert_eq!(
+            build(&["--max-size", "1G"]).unwrap().split,
+            limits(None, Some(1 << 30))
+        );
+        assert_eq!(
+            build(&["--max-size", "1G", "--max-duration", "5m"])
+                .unwrap()
+                .split,
+            limits(Some(300.0), Some(1 << 30))
+        );
+        assert_eq!(build(&[]).unwrap().survive_lost_videos, 0);
+        // Accepted without a split option; the library checks it against the
+        // video count it ends up with.
+        assert_eq!(
+            build(&["--survive-lost-videos", "1"])
+                .unwrap()
+                .survive_lost_videos,
+            1
+        );
+        assert_eq!(
+            build(&["--videos", "4", "--survive-lost-videos", "2"])
+                .unwrap()
+                .survive_lost_videos,
+            2
+        );
+    }
+
+    #[test]
+    fn videos_conflicts_with_limits() {
         for extra in [
-            &["--max-duration", "10m"][..],
-            &["--max-size", "1G"],
-            &["--videos", "3"],
-            &["--survive-lost-videos", "1"],
+            &["--videos", "2", "--max-size", "1G"][..],
+            &["--videos", "2", "--max-duration", "10m"],
         ] {
-            let e = build(extra).unwrap_err();
-            assert!(e.to_string().contains("not implemented yet (M8)"), "{e}");
+            let r = Cli::try_parse_from(["df2v", "encode", "f.bin"].iter().chain(extra));
+            assert_eq!(r.unwrap_err().exit_code(), 2, "{extra:?}");
         }
-        assert!(build(&["--videos", "1"]).is_ok());
-        assert!(build(&["--survive-lost-videos", "0"]).is_ok());
     }
 }

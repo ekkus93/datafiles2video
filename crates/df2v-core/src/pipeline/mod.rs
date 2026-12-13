@@ -23,11 +23,15 @@ use crate::{Error, Result};
 mod decode;
 mod encode;
 mod inspect;
+mod split;
 
 pub use decode::{AddVideoReport, DecodeOptions, DecodeReport, Decoder};
 pub(crate) use encode::resolve_layout;
 pub use encode::{EncodeOptions, EncodeReport, OutputVideo, encode, encode_with};
 pub use inspect::{InspectOptions, InspectReport, inspect, inspect_with};
+pub use split::{
+    ESTIMATED_BITS_PER_PIXEL, SplitPolicy, Timeline, estimated_bytes_per_sec, videos_needed,
+};
 
 /// Fixed QR settings for manifest frames, whatever the data codec (SPEC §6.4).
 pub fn manifest_codec_params() -> CodecParams {

@@ -335,7 +335,7 @@ The `raptorq` crate's `EncodingPacket` serialization: the 4-byte payload ID
 ### 7.5 Repair ratio
 
 - Default: **15%** extra (`--repair 15`).
-- Option `--survive-lost-videos k`: raise the repair ratio enough that the file
+- Option `--survive-lost-videos k` (default 0 = off): raise the repair ratio enough that the file
   can be rebuilt even if any k whole videos are missing. Roughly, each block
   needs at least `k × (largest per-video share of that block's symbols)` extra
   symbols, plus a safety margin.
@@ -546,7 +546,17 @@ Default 30 fps. Options: 24, 25, 30, 50, 60.
   limits above). The defaults apply only when none of these is given.
 - `--max-size` accepts units (`500M`, `2G`); `--max-duration` accepts `90s`,
   `45m`, `1h30m`. The size check uses an estimated bitrate, so it is
-  approximate; the encode report gives actual sizes.
+  approximate; the encode report gives actual sizes
+  (0.35 bits per pixel per distinct picture, rounded up from a measured
+  0.24 at 1080p, so videos tend to come out smaller than the limit). Both
+  limits may be given; the stricter one decides.
+- Each video has its own lead-in, periodic manifest repeats and lead-out
+  (§6.4), so its picture count is `lead_in + data + manifest_cycle ×
+  ⌊(data − 1) / interval⌋ + lead_out`, with a manifest cycle that grows
+  slightly with the number of videos (each lists its `VideoPlan`). The packet
+  budget is computed from this formula by `Timeline` in the library.
+- If the encode fails or is cancelled part-way, the videos already written
+  by that run are removed.
 - Output file names: `<stem>.df2v.<kk>of<NN>.mp4`, e.g.
   `report.df2v.01of03.mp4`, with `kk`/`NN` zero-padded to the width of N
   (at least 2 digits). A single video is named `<stem>.df2v.mp4`. With
