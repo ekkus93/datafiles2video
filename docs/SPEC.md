@@ -634,6 +634,11 @@ rates with the matching simulation profile.
 - success or failure, SHA-256 match
 - payload throughput (bytes per second of video)
 - `--sweep`: try several settings (module size, ECC, R) and print a table
+  Each QR candidate gets its own automatic tile grid, fitted exactly as a
+  direct encode with those settings would (smaller tiles give more per
+  frame); the table and ranking show the resolved grid. Library callers can
+  instead keep an explicit tile count for every candidate
+  (`SweepLayout::Explicit`).
 
 ---
 

@@ -22,7 +22,9 @@ use sha2::{Digest, Sha256};
 
 use crate::fec::BlockStatus;
 use crate::params::{CodecParams, QrEcc};
-use crate::pipeline::{DecodeOptions, DecodeStatus, Decoder, EncodeOptions, EncodeReport, encode};
+use crate::pipeline::{
+    DecodeOptions, DecodeStatus, Decoder, EncodeOptions, EncodeReport, encode, resolve_layout,
+};
 use crate::progress::{CancelToken, Event, ProgressSink};
 use crate::video::ffmpeg::{FfmpegConfig, probe_video, transcode};
 use crate::{Error, Result};
@@ -702,6 +704,26 @@ pub struct GridSweep {
     pub rs_parity: Vec<u8>,
 }
 
+/// How a sweep chooses the QR tile grid (columns x rows) per candidate.
+///
+/// A candidate that changes the QR version or module size changes the tile
+/// size, so the grid that fits is different for each candidate. In
+/// `LayoutParams::tiles`, `(0, 0)` means "automatic" and any other value is an
+/// explicit constraint. Grid-codec candidates always use one tile per frame
+/// whatever this says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepLayout {
+    /// Resolve the tile grid for every candidate with the same fitting rules as
+    /// a direct encode (as many tiles as fit), ignoring `base.encode.layout.tiles`.
+    #[default]
+    Auto,
+    /// Use `base.encode.layout.tiles` for every candidate: `(0, 0)` still means
+    /// automatic, but a non-zero count is an explicit constraint, so candidates
+    /// whose tiles do not fit it fail with a failed row.
+    Explicit,
+}
+
 /// Settings for [`sweep`] (SPEC §11.4 `--sweep`).
 ///
 /// The base codec in `base.encode.codec` decides which list is used: `qr`
@@ -710,6 +732,9 @@ pub struct GridSweep {
 pub struct SweepOptions {
     /// Everything not swept (frame size, fps, repair, profiles, ...).
     pub base: SimulateOptions,
+    /// How the QR tile grid is chosen for each candidate; see [`SweepLayout`].
+    #[serde(default)]
+    pub layout: SweepLayout,
     pub qr: QrSweep,
     pub grid: GridSweep,
     /// Candidate repeat counts; empty keeps the base value.
@@ -724,6 +749,7 @@ impl Default for SweepOptions {
     fn default() -> Self {
         SweepOptions {
             base: SimulateOptions::default(),
+            layout: SweepLayout::default(),
             qr: QrSweep::default(),
             grid: GridSweep::default(),
             repeat: Vec::new(),
@@ -749,6 +775,10 @@ pub struct SweepRow {
     pub recovery_margin: Option<f64>,
     pub packet_loss_rate: f64,
     pub payload_bytes_per_sec: f64,
+    /// Tile grid (columns, rows) the candidate was encoded with; `(0, 0)` if
+    /// it could not be resolved.
+    #[serde(default)]
+    pub tiles: (u32, u32),
     /// Why the run failed, including settings that could not be encoded.
     pub failure: Option<String>,
 }
@@ -762,6 +792,9 @@ pub struct RankedSettings {
     /// Worst margin over the profiles.
     pub worst_margin: f64,
     pub payload_bytes_per_sec: f64,
+    /// Resolved tile grid (columns, rows) the throughput was measured with.
+    #[serde(default)]
+    pub tiles: (u32, u32),
 }
 
 /// Result of [`sweep`].
@@ -836,10 +869,26 @@ pub fn sweep_candidates(opts: &SweepOptions) -> Vec<SweepSettings> {
     out
 }
 
+/// The encode options for one candidate: base options plus the candidate's
+/// codec and repeat count, with the QR tile grid reset to automatic under
+/// [`SweepLayout::Auto`] so it is resolved for the candidate's tile size.
+pub(crate) fn candidate_encode(opts: &SweepOptions, settings: &SweepSettings) -> EncodeOptions {
+    let mut enc = opts.base.encode.clone();
+    enc.codec = settings.codec.clone();
+    enc.layout.repeat = settings.repeat;
+    if opts.layout == SweepLayout::Auto {
+        enc.layout.tiles = (0, 0);
+    }
+    enc
+}
+
 /// Run [`simulate`] for every candidate setting and rank the survivors:
 /// settings that succeed on all profiles with margin >= `min_margin`, best
 /// payload throughput first. Settings that cannot be encoded (invalid
 /// parameters) produce failed rows instead of an error.
+///
+/// QR tile grids are resolved per candidate according to
+/// [`SweepOptions::layout`]; throughput and rankings use the resolved grid.
 pub fn sweep(
     input: &Path,
     opts: &SweepOptions,
@@ -866,9 +915,8 @@ pub fn sweep(
         progress.event(Event::Warning {
             message: format!("sweep: settings {} of {}", i + 1, candidates.len()),
         });
-        let mut enc = opts.base.encode.clone();
-        enc.codec = settings.codec.clone();
-        enc.layout.repeat = settings.repeat;
+        let enc = candidate_encode(opts, settings);
+        let tiles = resolve_layout(&enc).map(|l| l.tiles).unwrap_or((0, 0));
         match simulate_with(&cfg, input, &opts.base, &enc, &profiles, progress, cancel) {
             Ok(rep) => {
                 for r in &rep.profiles {
@@ -879,6 +927,7 @@ pub fn sweep(
                         recovery_margin: r.recovery_margin,
                         packet_loss_rate: r.packet_loss_rate,
                         payload_bytes_per_sec: r.payload_bytes_per_sec,
+                        tiles: rep.encode.layout.tiles,
                         failure: r.failure.clone(),
                     });
                 }
@@ -893,6 +942,7 @@ pub fn sweep(
                         settings: settings.clone(),
                         worst_margin: worst,
                         payload_bytes_per_sec: rep.encode.payload_bytes_per_sec,
+                        tiles: rep.encode.layout.tiles,
                     });
                 }
             }
@@ -905,6 +955,7 @@ pub fn sweep(
                         recovery_margin: None,
                         packet_loss_rate: 1.0,
                         payload_bytes_per_sec: 0.0,
+                        tiles,
                         failure: Some(e.to_string()),
                     });
                 }
@@ -1153,6 +1204,279 @@ mod tests {
                 .all(|w| w[0].payload_bytes_per_sec >= w[1].payload_bytes_per_sec)
         );
         assert_eq!(rep.ranked[0].rank, 1);
+    }
+
+    fn qr(version: u8, ecc: QrEcc, module_px: u32) -> CodecParams {
+        CodecParams::Qr {
+            version,
+            ecc,
+            module_px,
+            quiet_zone: 4,
+        }
+    }
+
+    /// 1080p base with the library default tile count (2, 1) and a QR codec.
+    fn qr_sweep_opts(layout: SweepLayout) -> SweepOptions {
+        SweepOptions {
+            base: SimulateOptions {
+                encode: EncodeOptions {
+                    codec: qr(40, QrEcc::M, 5),
+                    ..EncodeOptions::default()
+                },
+                ..SimulateOptions::default()
+            },
+            layout,
+            ..SweepOptions::default()
+        }
+    }
+
+    fn tile_of(codec: &CodecParams, layout: &LayoutParams) -> (u32, u32) {
+        crate::pipeline::make_codec(codec, layout)
+            .unwrap()
+            .tile_size()
+    }
+
+    fn setting(codec: CodecParams, repeat: u32) -> SweepSettings {
+        SweepSettings { codec, repeat }
+    }
+
+    /// F3 reproduction (no ffmpeg): at 1080p, version 35 with 6 px modules
+    /// makes 990 px tiles. The old sweep kept (2, 1) and could not lay them
+    /// out; direct encoding fits one column.
+    #[test]
+    fn v35_six_px_resolves_to_one_column_like_direct_encode() {
+        let cand = setting(qr(35, QrEcc::M, 6), 2);
+        let auto = candidate_encode(&qr_sweep_opts(SweepLayout::Auto), &cand);
+        let l = resolve_layout(&auto).unwrap();
+        assert_eq!(tile_of(&auto.codec, &l), (990, 990));
+        assert_eq!(l.tiles, (1, 1));
+        crate::layout::Layout::new(&l, (990, 990)).unwrap();
+
+        // What a direct encode with the same settings resolves.
+        let direct = EncodeOptions {
+            codec: cand.codec.clone(),
+            layout: LayoutParams {
+                tiles: (0, 0),
+                ..LayoutParams::default()
+            },
+            ..EncodeOptions::default()
+        };
+        assert_eq!(resolve_layout(&direct).unwrap(), l);
+
+        // The explicit (2, 1) constraint is preserved, and does not fit.
+        let explicit = candidate_encode(&qr_sweep_opts(SweepLayout::Explicit), &cand);
+        let l = resolve_layout(&explicit).unwrap();
+        assert_eq!(l.tiles, (2, 1));
+        assert!(crate::layout::Layout::new(&l, (990, 990)).is_err());
+    }
+
+    #[test]
+    fn smaller_tiles_get_more_slots_and_grid_stays_one() {
+        let opts = qr_sweep_opts(SweepLayout::Auto);
+        let slots = |m: u32| {
+            let enc = candidate_encode(&opts, &setting(qr(20, QrEcc::M, m), 2));
+            let t = resolve_layout(&enc).unwrap().tiles;
+            t.0 * t.1
+        };
+        // v20 tiles: (97 + 8) * m px.
+        assert_eq!(slots(2), 9 * 5); // 210 px tiles
+        assert!(slots(2) > slots(4) && slots(4) > slots(8));
+        assert_eq!(slots(8), 2); // 840 px tiles
+
+        let mut g = qr_sweep_opts(SweepLayout::Auto);
+        g.base.encode.codec = small_grid(4);
+        g.base.encode.layout.tiles = (3, 3);
+        let enc = candidate_encode(&g, &setting(small_grid(4), 1));
+        assert_eq!(resolve_layout(&enc).unwrap().tiles, (1, 1));
+    }
+
+    #[test]
+    fn candidate_products_match_direct_resolution() {
+        let mut opts = qr_sweep_opts(SweepLayout::Auto);
+        opts.qr = QrSweep {
+            version: vec![10, 25, 35, 40],
+            ecc: vec![QrEcc::L, QrEcc::H],
+            module_px: vec![3, 6],
+        };
+        opts.repeat = vec![1, 3];
+        let cands = sweep_candidates(&opts);
+        assert_eq!(cands.len(), 4 * 2 * 2 * 2);
+        for c in &cands {
+            let enc = candidate_encode(&opts, c);
+            assert_eq!(enc.layout.repeat, c.repeat);
+            let direct = EncodeOptions {
+                codec: c.codec.clone(),
+                layout: LayoutParams {
+                    repeat: c.repeat,
+                    tiles: (0, 0),
+                    ..LayoutParams::default()
+                },
+                ..EncodeOptions::default()
+            };
+            let got = resolve_layout(&enc);
+            let want = resolve_layout(&direct);
+            match (got, want) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{}", describe_settings(c)),
+                (Err(_), Err(_)) => {}
+                (a, b) => panic!("{}: {a:?} vs {b:?}", describe_settings(c)),
+            }
+        }
+        // Version 40 at 6 px (1110 px tiles) cannot fit 1080 rows: both agree.
+        let big = setting(qr(40, QrEcc::L, 6), 1);
+        assert!(resolve_layout(&candidate_encode(&opts, &big)).is_err());
+    }
+
+    #[test]
+    fn sweep_options_without_layout_field_default_to_auto() {
+        let mut v = serde_json::to_value(SweepOptions::default()).unwrap();
+        v.as_object_mut().unwrap().remove("layout");
+        let o: SweepOptions = serde_json::from_value(v).unwrap();
+        assert_eq!(o.layout, SweepLayout::Auto);
+    }
+
+    fn small_qr_base(dir: &Path) -> SimulateOptions {
+        SimulateOptions {
+            encode: EncodeOptions {
+                // Library default-style explicit (2, 1) at a small frame.
+                layout: LayoutParams {
+                    width: 640,
+                    height: 640,
+                    fps: 30,
+                    repeat: 1,
+                    tiles: (2, 1),
+                },
+                ..small_encode(qr(10, QrEcc::M, 4))
+            },
+            profiles: vec!["clean".into()],
+            decode_threads: Some(4),
+            temp_dir: Some(dir.to_path_buf()),
+            ..SimulateOptions::default()
+        }
+    }
+
+    /// Valid candidates that need a different grid (v25 at 4 px is 500 px:
+    /// one column in 640 px) succeed with Auto, agree with direct
+    /// simulation, and an invalid candidate yields failed rows only.
+    #[test]
+    fn qr_sweep_resolves_layout_per_candidate_and_mixes_invalid() {
+        if ffmpeg_available().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let input = input_file(dir.path(), 3_000);
+        let base = small_qr_base(dir.path());
+        let opts = SweepOptions {
+            base: base.clone(),
+            qr: QrSweep {
+                version: vec![10, 25, 41],
+                ..QrSweep::default()
+            },
+            min_margin: 0.0,
+            ..SweepOptions::default()
+        };
+        let rep = sweep(&input, &opts, &NoProgress, &CancelToken::new()).unwrap();
+        assert_eq!(rep.rows.len(), 3);
+        let row = |v: u8| {
+            rep.rows
+                .iter()
+                .find(
+                    |r| matches!(r.settings.codec, CodecParams::Qr { version, .. } if version == v),
+                )
+                .unwrap()
+        };
+        assert!(row(10).success, "{:?}", row(10));
+        assert!(row(25).success, "{:?}", row(25));
+        assert_eq!(row(10).tiles, (2, 2)); // 260 px tiles in 640x640
+        assert_eq!(row(25).tiles, (1, 1));
+        assert!(!row(41).success && row(41).failure.is_some());
+        assert_eq!(row(41).tiles, (0, 0));
+        assert_eq!(rep.ranked.len(), 2);
+        // Rankings carry the resolved grid and are ordered by throughput.
+        assert!(
+            rep.ranked
+                .windows(2)
+                .all(|w| w[0].payload_bytes_per_sec >= w[1].payload_bytes_per_sec)
+        );
+        for r in &rep.ranked {
+            let CodecParams::Qr { version, .. } = r.settings.codec else {
+                unreachable!()
+            };
+            assert_eq!(r.tiles, row(version).tiles);
+        }
+
+        // Direct simulation of v25 agrees with its sweep row.
+        let mut direct = base.clone();
+        direct.encode.codec = qr(25, QrEcc::M, 4);
+        direct.encode.layout.tiles = (0, 0);
+        let d = simulate(&input, &direct, &NoProgress, &CancelToken::new()).unwrap();
+        assert!(d.all_succeeded());
+        assert_eq!(d.encode.layout.tiles, row(25).tiles);
+        assert_eq!(
+            d.encode.payload_bytes_per_sec,
+            rep.ranked
+                .iter()
+                .find(|r| r.tiles == (1, 1))
+                .unwrap()
+                .payload_bytes_per_sec
+        );
+
+        // Explicit constraint: (2, 1) is kept, so v25 fails and v10 succeeds.
+        let mut ex = opts.clone();
+        ex.layout = SweepLayout::Explicit;
+        ex.qr.version = vec![10, 25];
+        let rep = sweep(&input, &ex, &NoProgress, &CancelToken::new()).unwrap();
+        assert!(rep.rows[0].success && rep.rows[0].tiles == (2, 1));
+        assert!(!rep.rows[1].success);
+
+        // The margin rule still applies: an unreachable margin ranks nothing.
+        let mut strict = opts.clone();
+        strict.qr.version = vec![10];
+        strict.min_margin = 1000.0;
+        let rep = sweep(&input, &strict, &NoProgress, &CancelToken::new()).unwrap();
+        assert!(rep.rows[0].success && rep.ranked.is_empty());
+    }
+
+    /// Several module/ECC/repeat combinations: every sweep row matches the
+    /// direct simulation of the same settings.
+    #[test]
+    fn qr_sweep_matches_direct_simulation_for_combinations() {
+        if ffmpeg_available().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let input = input_file(dir.path(), 2_000);
+        let base = small_qr_base(dir.path());
+        let opts = SweepOptions {
+            base: base.clone(),
+            qr: QrSweep {
+                version: vec![12],
+                ecc: vec![QrEcc::L, QrEcc::Q],
+                module_px: vec![3, 4],
+            },
+            repeat: vec![1, 2],
+            min_margin: 0.0,
+            ..SweepOptions::default()
+        };
+        let rep = sweep(&input, &opts, &NoProgress, &CancelToken::new()).unwrap();
+        assert_eq!(rep.rows.len(), 8);
+        for row in &rep.rows {
+            let mut d = base.clone();
+            d.encode.codec = row.settings.codec.clone();
+            d.encode.layout.repeat = row.settings.repeat;
+            d.encode.layout.tiles = (0, 0);
+            let d = simulate(&input, &d, &NoProgress, &CancelToken::new()).unwrap();
+            assert_eq!(
+                row.success,
+                d.all_succeeded(),
+                "{}",
+                describe_settings(&row.settings)
+            );
+            assert_eq!(row.tiles, d.encode.layout.tiles);
+            assert_eq!(
+                row.payload_bytes_per_sec,
+                d.profiles[0].payload_bytes_per_sec
+            );
+        }
     }
 
     #[test]

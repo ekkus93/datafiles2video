@@ -25,6 +25,7 @@ mod encode;
 mod inspect;
 
 pub use decode::{AddVideoReport, DecodeOptions, DecodeReport, Decoder};
+pub(crate) use encode::resolve_layout;
 pub use encode::{EncodeOptions, EncodeReport, OutputVideo, encode, encode_with};
 pub use inspect::{InspectOptions, InspectReport, inspect, inspect_with};
 
