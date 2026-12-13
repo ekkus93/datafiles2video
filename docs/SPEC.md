@@ -288,7 +288,9 @@ settings, then learn the data codec, resolution and grid layout from it.
 - The encoder records the file's last-modified time and, on Unix, its
   permission bits (masked to `0o777`; setuid, setgid and sticky bits are never
   stored). `decode` restores both by default; `--no-restore-metadata` skips it.
-  Permissions are restored only on Unix.
+  Permissions are restored only on Unix. The modified time is set first,
+  through a writable handle, and the permission mode last, so a read-only
+  original (e.g. `0o444`) keeps its timestamp (`docs/REVIEW_FIXES_SPEC.md` §3).
 - The manifest is not encrypted: anyone who decodes a video can read it.
   `encode --no-name` hides the original name:
   - `FileInfo.name` is `None`, and `modified_unix` / `unix_mode` are not stored.
@@ -354,6 +356,11 @@ size plus repair overhead), deleted when encoding ends.
 ---
 
 ## 8. Frame codecs
+
+> Follow-up work from the code review: [REVIEW_FIXES_SPEC.md](REVIEW_FIXES_SPEC.md)
+> and [REVIEW_FIXES_TODO.md](REVIEW_FIXES_TODO.md). Where they change a rule
+> below (§6.5, §11.4, §12.3, §13.4, §15), this document now describes the fixed
+> behavior.
 
 Two codecs exist. The **block grid (§8.3) is the default and main format**,
 because it holds much more data per frame. The QR codec (§8.2) is the
@@ -771,7 +778,13 @@ df2v simulate <FILE> [--profile NAME]... [--sweep] [encode options]
 
 - `decode` writes to a temporary file in the target folder and renames it only
   after the SHA-256 check passes.
-- It never overwrites an existing file without `--force`.
+- `encode` writes each video to a staging file beside its destination. It
+  publishes the video only after the writer has finished and a cancellation
+  check has passed. A failed or cancelled run deletes only its own staging
+  files and never touches an existing destination.
+- It never overwrites an existing file without `--force`. Without `--force`,
+  publication is no-clobber, so a file created during encoding is not
+  overwritten.
 - The file name from the manifest is cleaned: directory parts and characters
   not allowed in file names are removed.
 - Without `-o`, the output goes in the current folder under the cleaned
@@ -808,8 +821,21 @@ detection; several files in one set.
 - **Integration:** full encode → decode through ffmpeg with the `clean` and
   `yt-1080p-avc` profiles on small fixture files. Skipped with a clear message
   when ffmpeg isn't installed.
+- **Cancellation:** synchronized tests cancel encoding during lead-in, data,
+  lead-out and finalization; decoding during reads; and a transcode while its
+  child process is blocked. They check `Error::Cancelled`, CLI exit 130, removal
+  of partial files, preservation of existing destinations, and reaping of child
+  processes. Fixture waits are bounded, so a broken implementation fails
+  instead of hanging.
+- **Metadata regression:** a read-only (`0o444`) input round trip, run as an
+  ordinary user (the test skips itself under root, which would hide the bug).
+- **Sweep consistency:** QR sweep candidates give the same tile layout and
+  throughput as direct simulations with the same settings.
 - **CI:** `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`; a
-  separate job with ffmpeg installed for the integration tests.
+  separate job with ffmpeg installed for the `--include-ignored` tests; and an
+  exact-minimum job (`msrv`) that builds and tests the locked workspace on the
+  declared Rust minimum (1.90), including the `rxing`-only and `rqrr`-only reader
+  configurations.
 
 ---
 

@@ -3,6 +3,11 @@
 Work plan for [SPEC.md](SPEC.md). Section numbers (§) refer to the spec.
 Milestones are in order; each one should end with passing tests.
 
+Follow-up work from the code review is planned in
+[REVIEW_FIXES_SPEC.md](REVIEW_FIXES_SPEC.md) and tracked in
+[REVIEW_FIXES_TODO.md](REVIEW_FIXES_TODO.md). Its fixes F1–F4 and V1 are merged;
+the M5 metadata and M7 sweep items below are qualified by those fixes.
+
 ---
 
 ## M0: Project setup
@@ -11,7 +16,7 @@ Milestones are in order; each one should end with passing tests.
 - [x] `rust-toolchain.toml` (stable) and `rustfmt.toml`
 - [x] `.gitignore` for `target/` and generated videos
 - [x] CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` (§15)
-- [ ] Update README: what the project is, ffmpeg requirement, YouTube terms-of-service caveat (§1.3)
+- [x] Update README: what the project is, ffmpeg requirement, YouTube terms-of-service caveat (§1.3)
 
 ## M1: Core foundations
 - [x] `error` module: core `Error` enum with `thiserror` (§12.4)
@@ -57,7 +62,7 @@ Milestones are in order; each one should end with passing tests.
 - [x] Parallel detection with a bounded queue (§10.3)
 - [x] Discard repeated frame records by sequence number (§9.2)
 - [x] Write to a temporary file, check SHA-256, then rename; `--force` rule (§13.4)
-- [x] Record modified time and Unix mode on encode; restore on decode unless `--no-restore-metadata` (§6.5)
+- [x] Record modified time and Unix mode on encode; restore on decode unless `--no-restore-metadata` (§6.5). Read-only outputs keep their timestamp since review fix F2 (regression test `read_only_input_round_trip_restores_metadata`).
 - [x] `--no-name`: omit name/metadata from the manifest, generic video and output names (§6.5)
 - [x] `inspect` (§12.1)
 - [x] Integration test: encode → decode through ffmpeg with no recompression
@@ -87,16 +92,16 @@ Milestones are in order; each one should end with passing tests.
 - [x] Statistics, including recovery margin and throughput (§11.4)
 - [x] `--sweep` across module size, ECC level, repeat count; print a table
 - [x] Integration test with the `yt-1080p-avc` profile on a small fixture
-- [x] Run sweeps (`docs/notes/simulation-results.md`); keep the starting QR and grid defaults until real uploads (M9) say otherwise (§17 Q1, Q6)
+- [x] Run sweeps (`docs/notes/simulation-results.md`); keep the starting QR and grid defaults until real uploads (M9) say otherwise (§17 Q1, Q6). Sweep candidates now resolve their QR layouts per candidate (review fix F3), so the sweep results before that fix are superseded.
 - [x] Make the grid the default codec once it beats QR (§8)
 - [x] Report actual vs target bitrate per profile; warn on encoder overshoot (§11.2)
 
 ## M8: Multiple videos and resuming
 - [ ] Split into videos by `--max-duration` / `--max-size` / `--videos N`, evenly sized parts; `VideoPlan` in the manifest (§9.4)
-- [ ] Output file naming (§9.4)
+- [ ] Output file naming (§9.4). Done so far: the naming helper `video_file_name` and the `<stem>.df2v.mp4` single-video name are in place. Multi-video names are not produced until encoding splits.
 - [ ] Work directory: save manifest and received packets; `Decoder::open_work_dir` (§12.2)
 - [ ] `df2v status --work-dir` (§13.1)
-- [ ] Status report lists videos not yet seen and per-block shortfall
+- [ ] Status report lists videos not yet seen and per-block shortfall. Done so far: `DecodeStatus` (library) reports `videos_missing` and per-block `received_unique`/`needed`. Not done: the persisted `df2v status` report.
 - [ ] Tests: videos decoded in any order; across separate runs; one whole video missing with `--survive-lost-videos 1`
 
 ## M9: Real-world check
