@@ -333,8 +333,10 @@ fn validate(opts: &EncodeOptions) -> Result<()> {
 }
 
 /// Fill in the tile grid: `(1, 1)` for the grid codec, all that fit for QR
-/// when `(0, 0)` was given.
-fn resolve_layout(opts: &EncodeOptions) -> Result<LayoutParams> {
+/// when `(0, 0)` (automatic) was given. A non-zero QR tile count is an
+/// explicit constraint and is kept as is. Direct encoding and simulation
+/// sweeps share this function so they fit tiles identically.
+pub(crate) fn resolve_layout(opts: &EncodeOptions) -> Result<LayoutParams> {
     let mut l = opts.layout.clone();
     match opts.codec {
         CodecParams::Grid { .. } => l.tiles = (1, 1),

@@ -3,8 +3,9 @@
 use anyhow::{Context, Result};
 use df2v_core::params::QrEcc;
 use df2v_core::simulate::{
-    GridSweep, ProfileResult, QrSweep, SimulateOptions, SimulateReport, SweepOptions, SweepReport,
-    default_profile_names, describe_settings, parse_profile, profile_list, simulate, sweep,
+    GridSweep, ProfileResult, QrSweep, SimulateOptions, SimulateReport, SweepLayout, SweepOptions,
+    SweepReport, default_profile_names, describe_settings, parse_profile, profile_list, simulate,
+    sweep,
 };
 
 use super::Ctx;
@@ -48,6 +49,9 @@ fn ecc(e: EccArg) -> QrEcc {
     }
 }
 
+/// Sweep options for the CLI. The CLI has no tile-count flag, so the QR tile
+/// grid is always automatic (`SweepLayout::Auto`): each candidate is fitted
+/// exactly as `df2v simulate`/`encode` fits it with the same settings.
 pub fn build_sweep(a: &SimulateArgs, base: SimulateOptions) -> SweepOptions {
     SweepOptions {
         base,
@@ -62,6 +66,7 @@ pub fn build_sweep(a: &SimulateArgs, base: SimulateOptions) -> SweepOptions {
             rs_parity: a.sweep_parity.clone(),
         },
         repeat: a.sweep_repeat.clone(),
+        layout: SweepLayout::Auto,
         ..SweepOptions::default()
     }
 }
@@ -168,14 +173,24 @@ fn summarize(r: &SimulateReport, ctx: &Ctx) {
     );
 }
 
+/// `2x1 tiles`; empty when the layout was not resolved.
+fn tiles_label(t: (u32, u32)) -> String {
+    if t == (0, 0) {
+        String::new()
+    } else {
+        format!("{}x{}", t.0, t.1)
+    }
+}
+
 fn summarize_sweep(r: &SweepReport, ctx: &Ctx) {
     ctx.out.info(format!("Profiles: {}", r.profiles.join(", ")));
     for row in &r.rows {
         ctx.out.detail(
             1,
             format!(
-                "{:<40} {:<14} {:<4} lost {:>5.1}% {}/s",
+                "{:<40} {:<8} {:<14} {:<4} lost {:>5.1}% {}/s",
                 describe_settings(&row.settings),
+                tiles_label(row.tiles),
                 row.profile,
                 if row.success { "ok" } else { "FAIL" },
                 row.packet_loss_rate * 100.0,
@@ -192,9 +207,10 @@ fn summarize_sweep(r: &SweepReport, ctx: &Ctx) {
         .info("Settings that survived every profile, fastest first:");
     for s in &r.ranked {
         ctx.out.info(format!(
-            "{:>3}. {:<40} {:>9}/s  worst margin {:+.0}%",
+            "{:>3}. {:<40} {:<8} {:>9}/s  worst margin {:+.0}%",
             s.rank,
             describe_settings(&s.settings),
+            tiles_label(s.tiles),
             format_size(s.payload_bytes_per_sec as u64),
             s.worst_margin * 100.0,
         ));

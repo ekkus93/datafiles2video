@@ -363,3 +363,93 @@ fn failed_forced_encode_keeps_the_existing_video() {
     let left: Vec<_> = std::fs::read_dir(&videos).unwrap().collect();
     assert_eq!(left.len(), 1, "no staging leftovers: {left:?}");
 }
+
+/// F3: a QR sweep fits tiles per candidate like a direct simulation does.
+/// Version 35 at 6 px makes 990 px tiles, which need one column at 1080p.
+#[test]
+fn qr_sweep_selects_candidate_the_old_layout_rejected() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("sweep-layout");
+    let input = dir.join("in.bin");
+    let data: Vec<u8> = (0..3000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+        .collect();
+    std::fs::write(&input, &data).unwrap();
+    let common = [
+        "--fps",
+        "10",
+        "--lead-in",
+        "0.2",
+        "--lead-out",
+        "0.2",
+        "--manifest-interval",
+        "1",
+        "--profile",
+        "clean",
+        "--codec",
+        "qr",
+    ];
+
+    let mut direct = vec!["--json", "simulate", s(&input)];
+    direct.extend(["--qr-version", "35", "--module-px", "6"]);
+    direct.extend(common);
+    let o = df2v(&direct);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let d: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(d["encode"]["layout"]["tiles"], serde_json::json!([1, 1]));
+
+    // Sweep two candidates: 35/6 px (1 column) and 20/6 px (smaller tiles).
+    let mut sweep = vec!["--json", "simulate", s(&input), "--sweep"];
+    sweep.extend(["--sweep-qr-version", "35,20", "--sweep-module-px", "6"]);
+    sweep.extend(common);
+    let o = df2v(&sweep);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let rows = r["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["success"], true, "{row}");
+    }
+    let tiles_of = |v: u64| {
+        rows.iter()
+            .find(|row| row["settings"]["codec"]["Qr"]["version"] == v)
+            .map(|row| row["tiles"].clone())
+            .unwrap()
+    };
+    assert_eq!(tiles_of(35), d["encode"]["layout"]["tiles"]);
+    assert_eq!(tiles_of(35), serde_json::json!([1, 1]));
+    // 630 px tiles: smaller than v35's, so three columns fit.
+    assert_eq!(tiles_of(20), serde_json::json!([3, 1]));
+    let ranked = r["ranked"].as_array().unwrap();
+    assert_eq!(ranked.len(), 2);
+    assert!(
+        ranked
+            .iter()
+            .any(|x| x["settings"]["codec"]["Qr"]["version"] == 35)
+    );
+    assert_eq!(
+        ranked
+            .iter()
+            .find(|x| x["settings"]["codec"]["Qr"]["version"] == 35)
+            .unwrap()["payload_bytes_per_sec"],
+        d["encode"]["payload_bytes_per_sec"]
+    );
+
+    // Human output names the resolved layout and the selected candidate.
+    let mut human = vec!["simulate", s(&input), "--sweep", "-v"];
+    human.extend(["--sweep-qr-version", "35", "--sweep-module-px", "6"]);
+    human.extend(common);
+    let o = df2v(&human);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let err = text(&o.stdout) + &text(&o.stderr);
+    assert!(
+        err.contains("Settings that survived every profile"),
+        "{err}"
+    );
+    assert!(
+        err.contains("qr v35 M m6 x2") && err.contains("1x1"),
+        "{err}"
+    );
+}
