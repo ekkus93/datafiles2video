@@ -388,17 +388,13 @@ impl FfmpegWriter {
     /// Width and height must be even (`yuv420p`).
     ///
     /// Command line:
-    /// `ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt gray
-    /// -s WxH -r FPS -i - -c:v libx264 -preset P -crf C -pix_fmt yuv420p
-    /// -g G -bf 2 -movflags +faststart out`
-    pub fn create(
-        cfg: &FfmpegConfig,
-        out: &Path,
+    /// Check the settings `create` would reject, without launching ffmpeg.
+    pub fn validate_settings(
         width: u32,
         height: u32,
         fps: u32,
         settings: &X264Settings,
-    ) -> Result<Self> {
+    ) -> Result<()> {
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
             return Err(Error::InvalidInput(format!(
                 "video size {width}x{height} must be even and non-zero"
@@ -413,6 +409,21 @@ impl FfmpegWriter {
         if settings.preset.is_empty() {
             return Err(Error::InvalidInput("x264 preset is empty".into()));
         }
+        Ok(())
+    }
+
+    /// `ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt gray
+    /// -s WxH -r FPS -i - -c:v libx264 -preset P -crf C -pix_fmt yuv420p
+    /// -g G -bf 2 -movflags +faststart out`
+    pub fn create(
+        cfg: &FfmpegConfig,
+        out: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        settings: &X264Settings,
+    ) -> Result<Self> {
+        Self::validate_settings(width, height, fps, settings)?;
         let keyint = settings.keyint.unwrap_or((fps / 2).max(1));
         let mut cmd = Command::new(&cfg.ffmpeg);
         cmd.args(COMMON_ARGS)
