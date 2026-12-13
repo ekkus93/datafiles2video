@@ -97,12 +97,12 @@ the M5 metadata and M7 sweep items below are qualified by those fixes.
 - [x] Report actual vs target bitrate per profile; warn on encoder overshoot (§11.2)
 
 ## M8: Multiple videos and resuming
-- [ ] Split into videos by `--max-duration` / `--max-size` / `--videos N`, evenly sized parts; `VideoPlan` in the manifest (§9.4)
-- [ ] Output file naming (§9.4). Done so far: the naming helper `video_file_name` and the `<stem>.df2v.mp4` single-video name are in place. Multi-video names are not produced until encoding splits.
-- [ ] Work directory: save manifest and received packets; `Decoder::open_work_dir` (§12.2)
-- [ ] `df2v status --work-dir` (§13.1)
-- [ ] Status report lists videos not yet seen and per-block shortfall. Done so far: `DecodeStatus` (library) reports `videos_missing` and per-block `received_unique`/`needed`. Not done: the persisted `df2v status` report.
-- [ ] Tests: videos decoded in any order; across separate runs; one whole video missing with `--survive-lost-videos 1`
+- [x] Split into videos by `--max-duration` / `--max-size` / `--videos N`, evenly sized parts; `VideoPlan` in the manifest (§9.4)
+- [x] Output file naming (§9.4).
+- [x] Work directory: save manifest and received packets; `Decoder::open_work_dir` (§12.2)
+- [x] `df2v status --work-dir` (§13.1)
+- [x] Status report lists videos not yet seen and per-block shortfall.
+- [x] Tests: videos decoded in any order; across separate runs; one whole video missing with `--survive-lost-videos 1`
 
 ## M9: Real-world check
 - [x] Write the YouTube calibration steps (§11.3): `docs/CALIBRATION.md`
