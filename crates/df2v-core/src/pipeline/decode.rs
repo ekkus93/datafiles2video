@@ -562,24 +562,16 @@ fn hash_open_file(f: &std::fs::File) -> Result<[u8; 32]> {
 
 /// Apply stored modified time and permissions (SPEC §6.5). Without stored
 /// permissions, Unix files get `0o644` (temp files start as `0o600`).
+///
+/// The timestamp is set first, through a writable handle, because the final
+/// mode may be read-only (e.g. `0o444`) and reopening for write would then
+/// fail. The mode (masked to `0o777`) is applied last.
 fn restore_metadata(path: &Path, info: &FileInfo, restore: bool) -> Result<bool> {
     let io = |source| Error::IoPath {
         path: path.to_path_buf(),
         source,
     };
     let mut restored = false;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = match (restore, info.unix_mode) {
-            (true, Some(m)) => {
-                restored = true;
-                m & 0o777
-            }
-            _ => 0o644,
-        };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(io)?;
-    }
     if restore && let Some(secs) = info.modified_unix {
         let t = if secs >= 0 {
             UNIX_EPOCH + Duration::from_secs(secs as u64)
@@ -593,5 +585,95 @@ fn restore_metadata(path: &Path, info: &FileInfo, restore: bool) -> Result<bool>
         f.set_modified(t).map_err(io)?;
         restored = true;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match (restore, info.unix_mode) {
+            (true, Some(m)) => {
+                restored = true;
+                m & 0o777
+            }
+            _ => 0o644,
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(io)?;
+    }
     Ok(restored)
+}
+
+#[cfg(all(test, unix))]
+mod restore_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn info(mode: Option<u32>, mtime: Option<i64>) -> FileInfo {
+        FileInfo {
+            name: None,
+            size: 1,
+            sha256: [0; 32],
+            modified_unix: mtime,
+            unix_mode: mode,
+        }
+    }
+
+    fn file() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (d, p)
+    }
+
+    fn mode_of(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn mtime_of(p: &Path) -> u64 {
+        std::fs::metadata(p)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn read_only_mode_with_mtime() {
+        let (_d, p) = file();
+        assert!(restore_metadata(&p, &info(Some(0o444), Some(1_000_000_000)), true).unwrap());
+        assert_eq!(mode_of(&p), 0o444);
+        assert_eq!(mtime_of(&p), 1_000_000_000);
+    }
+
+    #[test]
+    fn writable_mode_and_mask() {
+        let (_d, p) = file();
+        assert!(restore_metadata(&p, &info(Some(0o4755), Some(1_000_000_001)), true).unwrap());
+        assert_eq!(mode_of(&p), 0o755);
+        assert_eq!(mtime_of(&p), 1_000_000_001);
+    }
+
+    #[test]
+    fn absent_metadata_uses_fallback_and_reports_false() {
+        let (_d, p) = file();
+        assert!(!restore_metadata(&p, &info(None, None), true).unwrap());
+        assert_eq!(mode_of(&p), 0o644);
+    }
+
+    #[test]
+    fn opt_out_ignores_stored_values() {
+        let (_d, p) = file();
+        let before = mtime_of(&p);
+        assert!(!restore_metadata(&p, &info(Some(0o444), Some(1_000_000_000)), false).unwrap());
+        assert_eq!(mode_of(&p), 0o644);
+        assert_eq!(mtime_of(&p), before);
+    }
+
+    #[test]
+    fn errors_carry_the_path() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("missing");
+        let e = restore_metadata(&p, &info(Some(0o444), Some(5)), true).unwrap_err();
+        assert!(e.to_string().contains("missing"), "{e}");
+    }
 }

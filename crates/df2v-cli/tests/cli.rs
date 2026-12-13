@@ -222,3 +222,114 @@ fn decode_of_a_non_video_fails() {
     let o = df2v(&["decode", s(&f), "--out-dir", s(&dir)]);
     assert_eq!(code(&o), 1);
 }
+
+/// F2 regression: a read-only (0444) input with a known mtime must decode
+/// successfully for an ordinary user. Root bypasses permission checks and
+/// would mask the original bug, so the test refuses to run as root.
+#[cfg(unix)]
+#[test]
+fn read_only_input_round_trip_restores_metadata() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
+    if !have_ffmpeg() {
+        return;
+    }
+    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    if uid.trim() == "0" {
+        eprintln!("skipping: running as root would mask the permission bug");
+        return;
+    }
+    let dir = scratch("readonly");
+    let input = dir.join("ro.bin");
+    let data: Vec<u8> = (0..3000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+        .collect();
+    std::fs::write(&input, &data).unwrap();
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&input)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let videos = dir.join("videos");
+    let o = df2v(&[
+        "--json",
+        "encode",
+        s(&input),
+        "-o",
+        s(&videos),
+        "--codec",
+        "grid",
+        "--width",
+        "640",
+        "--height",
+        "640",
+        "--fps",
+        "10",
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let video = PathBuf::from(report["videos"][0]["path"].as_str().unwrap());
+
+    let out_dir = dir.join("out");
+    let o = df2v(&["--json", "decode", s(&video), "--out-dir", s(&out_dir)]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["metadata_restored"], true);
+    let out = out_dir.join("ro.bin");
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+    let md = std::fs::metadata(&out).unwrap();
+    assert_eq!(md.permissions().mode() & 0o777, 0o444);
+    assert_eq!(md.modified().unwrap(), mtime);
+
+    // Opt-out: fallback mode, report false.
+    let out2 = dir.join("out2");
+    let o = df2v(&[
+        "--json",
+        "decode",
+        s(&video),
+        "--out-dir",
+        s(&out2),
+        "--no-restore-metadata",
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["metadata_restored"], false);
+    let md = std::fs::metadata(out2.join("ro.bin")).unwrap();
+    assert_eq!(md.permissions().mode() & 0o777, 0o644);
+
+    // --no-name: no stored metadata, fallback mode, report false.
+    let videos3 = dir.join("videos3");
+    let o = df2v(&[
+        "--json",
+        "encode",
+        s(&input),
+        "-o",
+        s(&videos3),
+        "--no-name",
+        "--codec",
+        "grid",
+        "--width",
+        "640",
+        "--height",
+        "640",
+        "--fps",
+        "10",
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let video3 = PathBuf::from(report["videos"][0]["path"].as_str().unwrap());
+    let out3 = dir.join("out3");
+    let o = df2v(&["--json", "decode", s(&video3), "--out-dir", s(&out3)]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["metadata_restored"], false);
+    let p = rep["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(p).unwrap(), data);
+    assert_eq!(
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
