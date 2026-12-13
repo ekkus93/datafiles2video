@@ -98,7 +98,16 @@ pub struct EncodeReport {
     pub payload_bytes_per_sec: f64,
 }
 
-/// Creates a writer for `path` with frames of `layout`'s size and fps.
+/// Creates a writer for a *staging* path with frames of `layout`'s size and
+/// fps.
+///
+/// The path is an empty file this operation just created next to the final
+/// destination, named with the destination's `.mp4` extension. The factory
+/// must write the finished video to exactly that path (overwriting is fine)
+/// and must not delete it, nor touch the final destination: `encode_with`
+/// publishes the staging file only after the writer finished and the
+/// operation was not cancelled, and removes it on every failure. Validate
+/// backend settings before creating any process or file where possible.
 pub type WriterFactory<'a> = dyn FnMut(&Path, &LayoutParams) -> Result<Box<dyn VideoWriter>> + 'a;
 
 /// Encode `input` into video(s) in `out_dir` through ffmpeg.
@@ -109,6 +118,13 @@ pub fn encode(
     progress: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<EncodeReport> {
+    validate(opts)?;
+    FfmpegWriter::validate_settings(
+        opts.layout.width,
+        opts.layout.height,
+        opts.layout.fps,
+        &opts.tools.x264,
+    )?;
     let cfg = FfmpegConfig::discover(opts.tools.ffmpeg.as_deref())?;
     let x264 = opts.tools.x264.clone();
     let mut factory = |path: &Path, l: &LayoutParams| -> Result<Box<dyn VideoWriter>> {
@@ -584,15 +600,74 @@ struct VideoJob<'a> {
     pool: Option<&'a rayon::ThreadPool>,
 }
 
-/// Deletes a partial output file unless disarmed.
-struct RemoveOnDrop<'a>(Option<&'a Path>);
-
-impl Drop for RemoveOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(p) = self.0 {
-            let _ = std::fs::remove_file(p);
+/// Creates the staging file for `dest`: an empty file next to it, created
+/// exclusively (never an existing file), keeping the `.mp4` extension. The
+/// returned path deletes the file when dropped unless persisted.
+fn stage_path(dest: &Path) -> Result<tempfile::TempPath> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = dest.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out".into());
+    let ext = dest
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mp4".into());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    for _ in 0..100 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cand = dir.join(format!(
+            ".{name}.df2v-stage-{}-{nanos}-{n}.{ext}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(_) => {
+                return tempfile::TempPath::try_from_path(cand.clone())
+                    .map_err(|source| Error::IoPath { path: cand, source });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(Error::IoPath { path: cand, source }),
         }
     }
+    Err(Error::InvalidInput(format!(
+        "could not create a staging file beside {}",
+        dest.display()
+    )))
+}
+
+/// Move the finished staging file to `dest`. With `force` an existing file is
+/// replaced atomically; without it an existing file is never touched, even if
+/// it appeared after the preflight check. The staging file is removed on
+/// failure.
+fn publish(stage: tempfile::TempPath, dest: &Path, force: bool) -> Result<()> {
+    let r = if force {
+        stage.persist(dest).map_err(|e| e.error)
+    } else {
+        stage.persist_noclobber(dest).map_err(|e| e.error)
+    };
+    r.map_err(|source| {
+        if source.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::InvalidInput(format!(
+                "{} already exists (use force to overwrite)",
+                dest.display()
+            ))
+        } else {
+            Error::IoPath {
+                path: dest.to_path_buf(),
+                source,
+            }
+        }
+    })
 }
 
 /// A video writer that shows each picture `repeat` times.
@@ -638,9 +713,10 @@ fn write_video(
     let lead_out = pictures_for(job.opts.lead_out_secs).max(cycle);
     let interval = pictures_for(job.opts.manifest_interval_secs).max(1);
 
-    let mut guard = RemoveOnDrop(Some(job.path));
+    // Owned staging file; removed on drop unless published.
+    let stage = stage_path(job.path)?;
     let mut out = Out {
-        writer: factory(job.path, l)?,
+        writer: factory(&stage, l)?,
         repeat: l.repeat,
         pictures: 0,
         manifest: job.manifest_pics,
@@ -714,7 +790,8 @@ fn write_video(
     out.manifest_run(lead_out)?;
     let pictures = out.pictures;
     out.writer.finish()?;
-    guard.0 = None;
+    cancel.check()?;
+    publish(stage, job.path, job.opts.force)?;
     progress.event(Event::StageFinished {
         stage: Stage::Writing,
     });

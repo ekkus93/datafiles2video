@@ -498,3 +498,256 @@ fn frame_returned_after_manifest_is_read() {
         data
     );
 }
+
+// ---- F1: output lifecycle (staging, publication, cleanup) ----
+
+/// Names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+fn no_stage_files(dir: &Path) {
+    let n = names(dir);
+    assert!(
+        n.iter().all(|f| !f.contains("df2v-stage")),
+        "staging files left behind: {n:?}"
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fail {
+    None,
+    Factory,
+    Write,
+    Finish,
+    /// Cancel after the writer finished, before publication.
+    CancelAtFinish,
+    /// Another process creates the destination during encoding.
+    DestAppears,
+}
+
+struct FlakyWriter {
+    inner: MemoryWriter,
+    fail: Fail,
+    cancel: CancelToken,
+    writes: u32,
+}
+
+impl VideoWriter for FlakyWriter {
+    fn write_frame(&mut self, f: &GrayImage) -> Result<()> {
+        self.writes += 1;
+        if self.fail == Fail::Write && self.writes == 3 {
+            return Err(Error::InvalidInput("injected write failure".into()));
+        }
+        self.inner.write_frame(f)
+    }
+    fn finish(self: Box<Self>) -> Result<()> {
+        match self.fail {
+            Fail::Finish => Err(Error::InvalidInput("injected finish failure".into())),
+            Fail::CancelAtFinish => {
+                self.cancel.cancel();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Encode a small file with an injected failure. `existing` is the bytes of
+/// a pre-existing destination video. Returns the result, the output folder
+/// and the destination path.
+fn encode_flaky(
+    fail: Fail,
+    force: bool,
+    existing: Option<&[u8]>,
+) -> (Result<EncodeReport>, tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_input(dir.path(), "clip.bin", &Rng(5).bytes(3000));
+    let out = fresh_out(dir.path());
+    let dest = out.join("clip.df2v.mp4");
+    if let Some(b) = existing {
+        std::fs::write(&dest, b).unwrap();
+    }
+    let opts = EncodeOptions {
+        force,
+        ..grid_opts()
+    };
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let dest2 = dest.clone();
+    let mut factory = move |path: &Path, _l: &LayoutParams| -> Result<Box<dyn VideoWriter>> {
+        if fail == Fail::Factory {
+            return Err(Error::InvalidInput("injected factory failure".into()));
+        }
+        assert!(path.exists(), "staging file is pre-created");
+        assert_ne!(path, dest2, "writer must get a staging path");
+        assert_eq!(path.extension().unwrap(), "mp4");
+        assert_eq!(path.parent(), dest2.parent());
+        std::fs::write(path, b"new video").unwrap();
+        if fail == Fail::DestAppears {
+            std::fs::write(&dest2, b"raced").unwrap();
+        }
+        Ok(Box::new(FlakyWriter {
+            inner: MemoryWriter::new(),
+            fail,
+            cancel: token.clone(),
+            writes: 0,
+        }))
+    };
+    let r = encode_with(&input, &out, &opts, &mut factory, &NoProgress, &cancel);
+    (r, dir, dest)
+}
+
+#[test]
+fn new_output_is_published_without_leftovers() {
+    let (r, dir, dest) = encode_flaky(Fail::None, false, None);
+    let report = r.unwrap();
+    assert_eq!(report.videos[0].path, dest);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new video");
+    assert_eq!(report.videos[0].bytes, Some(9));
+    assert_eq!(names(dest.parent().unwrap()), ["clip.df2v.mp4"]);
+    no_stage_files(dir.path());
+}
+
+#[test]
+fn forced_replacement_swaps_in_the_new_video() {
+    let (r, _dir, dest) = encode_flaky(Fail::None, true, Some(b"old video bytes"));
+    r.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new video");
+    assert_eq!(names(dest.parent().unwrap()), ["clip.df2v.mp4"]);
+}
+
+#[test]
+fn existing_output_is_refused_without_force_and_untouched() {
+    let (r, _dir, dest) = encode_flaky(Fail::None, false, Some(b"old video bytes"));
+    assert!(matches!(r, Err(Error::InvalidInput(m)) if m.contains("already exists")));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old video bytes");
+    assert_eq!(names(dest.parent().unwrap()), ["clip.df2v.mp4"]);
+}
+
+#[test]
+fn failures_preserve_the_existing_destination() {
+    for fail in [
+        Fail::Factory,
+        Fail::Write,
+        Fail::Finish,
+        Fail::CancelAtFinish,
+    ] {
+        let (r, _dir, dest) = encode_flaky(fail, true, Some(b"old video bytes"));
+        let e = r.expect_err("encode must fail");
+        assert_eq!(
+            matches!(e, Error::Cancelled),
+            fail == Fail::CancelAtFinish,
+            "{e}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old video bytes");
+        assert_eq!(names(dest.parent().unwrap()), ["clip.df2v.mp4"]);
+    }
+}
+
+#[test]
+fn failures_leave_no_partial_output_when_none_existed() {
+    for fail in [
+        Fail::Factory,
+        Fail::Write,
+        Fail::Finish,
+        Fail::CancelAtFinish,
+    ] {
+        let (r, _dir, dest) = encode_flaky(fail, false, None);
+        assert!(r.is_err());
+        assert!(names(dest.parent().unwrap()).is_empty(), "left files");
+    }
+}
+
+#[test]
+fn destination_created_during_encoding_is_not_clobbered() {
+    let (r, _dir, dest) = encode_flaky(Fail::DestAppears, false, None);
+    assert!(matches!(r, Err(Error::InvalidInput(m)) if m.contains("already exists")));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"raced");
+    assert_eq!(names(dest.parent().unwrap()), ["clip.df2v.mp4"]);
+}
+
+#[test]
+fn failed_publication_keeps_destination_and_cleans_staging() {
+    // A directory at the destination cannot be replaced by a file.
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_input(dir.path(), "clip.bin", &Rng(6).bytes(3000));
+    let out = fresh_out(dir.path());
+    let dest = out.join("clip.df2v.mp4");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("keep"), b"x").unwrap();
+    let opts = EncodeOptions {
+        force: true,
+        ..grid_opts()
+    };
+    let mut factory = |_p: &Path, _l: &LayoutParams| -> Result<Box<dyn VideoWriter>> {
+        Ok(Box::new(MemoryWriter::new()))
+    };
+    let r = encode_with(
+        &input,
+        &out,
+        &opts,
+        &mut factory,
+        &NoProgress,
+        &CancelToken::new(),
+    );
+    assert!(r.is_err());
+    assert_eq!(std::fs::read(dest.join("keep")).unwrap(), b"x");
+    assert_eq!(names(&out), ["clip.df2v.mp4"]);
+}
+
+#[test]
+fn invalid_ffmpeg_settings_fail_before_touching_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_input(dir.path(), "clip.bin", &Rng(7).bytes(3000));
+    let out = fresh_out(dir.path());
+    let dest = out.join("clip.df2v.mp4");
+    std::fs::write(&dest, b"old video bytes").unwrap();
+    let mut opts = grid_opts();
+    opts.force = true;
+    opts.layout.width = 641;
+    let r = encode(&input, &out, &opts, &NoProgress, &CancelToken::new());
+    assert!(matches!(r, Err(Error::InvalidInput(m)) if m.contains("even")));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old video bytes");
+    assert_eq!(names(&out), ["clip.df2v.mp4"]);
+}
+
+#[test]
+fn ffmpeg_round_trip_through_staging_leaves_no_temp_files() {
+    if crate::video::ffmpeg::ffmpeg_available().is_none() {
+        eprintln!("SKIP: ffmpeg is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = Rng(21).bytes(4000);
+    let input = write_input(dir.path(), "clip.bin", &data);
+    let out = fresh_out(dir.path());
+    let dest = out.join("clip.df2v.mp4");
+    std::fs::write(&dest, b"old").unwrap();
+    let opts = EncodeOptions {
+        force: true,
+        ..grid_opts()
+    };
+    let er = encode(&input, &out, &opts, &NoProgress, &CancelToken::new()).unwrap();
+    assert_eq!(er.videos[0].path, dest);
+    assert_eq!(
+        er.videos[0].bytes,
+        Some(std::fs::metadata(&dest).unwrap().len())
+    );
+    assert_eq!(names(&out), ["clip.df2v.mp4"]);
+    let dec_out = dir.path().join("dec");
+    std::fs::create_dir(&dec_out).unwrap();
+    let mut dec = decoder(&dec_out);
+    let ar = dec
+        .add_video(&dest, &NoProgress, &CancelToken::new())
+        .unwrap();
+    assert!(ar.status.complete);
+    let dr = dec.finish(&NoProgress).unwrap();
+    assert_eq!(std::fs::read(dr.path).unwrap(), data);
+    no_stage_files(dir.path());
+}

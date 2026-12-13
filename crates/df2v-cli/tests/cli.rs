@@ -222,3 +222,33 @@ fn decode_of_a_non_video_fails() {
     let o = df2v(&["decode", s(&f), "--out-dir", s(&dir)]);
     assert_eq!(code(&o), 1);
 }
+
+#[test]
+fn failed_forced_encode_keeps_the_existing_video() {
+    let dir = scratch("force-invalid");
+    let input = dir.join("sample.bin");
+    std::fs::write(&input, vec![7u8; 3000]).unwrap();
+    let videos = dir.join("videos");
+    std::fs::create_dir_all(&videos).unwrap();
+    let existing = videos.join("sample.df2v.mp4");
+    std::fs::write(&existing, b"precious original video").unwrap();
+
+    let o = df2v(&[
+        "encode",
+        s(&input),
+        "-o",
+        s(&videos),
+        "--force",
+        "--width",
+        "641",
+        "--height",
+        "640",
+    ]);
+    assert_ne!(code(&o), 0, "odd width must fail");
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        b"precious original video"
+    );
+    let left: Vec<_> = std::fs::read_dir(&videos).unwrap().collect();
+    assert_eq!(left.len(), 1, "no staging leftovers: {left:?}");
+}
