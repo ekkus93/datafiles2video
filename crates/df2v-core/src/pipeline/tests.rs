@@ -751,3 +751,5 @@ fn ffmpeg_round_trip_through_staging_leaves_no_temp_files() {
     assert_eq!(std::fs::read(dr.path).unwrap(), data);
     no_stage_files(dir.path());
 }
+
+mod cancel;

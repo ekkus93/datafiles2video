@@ -8,7 +8,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -203,10 +204,35 @@ impl StderrTail {
 }
 
 /// Owns a child process; kills and reaps it on drop unless it was waited for.
+///
+/// The child sits behind a mutex that is only ever held for a single
+/// non-blocking call, so a cancellation watchdog can kill it while another
+/// thread is blocked reading or writing one of its pipes (the pipe then
+/// breaks and the blocked call returns).
 struct ChildGuard {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stderr: StderrTail,
     reaped: bool,
+    watchdog: Option<Watchdog>,
+}
+
+/// Kills a child as soon as a cancel token fires. Stops when dropped.
+struct Watchdog {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl ChildGuard {
@@ -227,38 +253,68 @@ impl ChildGuard {
         let stderr = StderrTail::spawn(child.stderr.take().expect("stderr was piped"));
         Ok((
             ChildGuard {
-                child,
+                child: Arc::new(Mutex::new(child)),
                 stderr,
                 reaped: false,
+                watchdog: None,
             },
             stdin,
             stdout,
         ))
     }
 
+    /// Kill the child as soon as `cancel` fires, even while another thread
+    /// is blocked on one of its pipes. Replaces any earlier watchdog.
+    fn watch(&mut self, cancel: &CancelToken) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, child, cancel) = (Arc::clone(&stop), Arc::clone(&self.child), cancel.clone());
+        let handle = thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                if cancel.is_cancelled() {
+                    let _ = lock(&child).kill();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        self.watchdog = Some(Watchdog {
+            stop,
+            handle: Some(handle),
+        });
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        let status = lock(&self.child).try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
     /// Wait for exit, polling up to `limit`, then kill.
     fn wait_or_kill(&mut self, limit: Duration) -> Result<ExitStatus> {
         let start = Instant::now();
         loop {
-            if let Some(status) = self.child.try_wait()? {
-                self.reaped = true;
+            if let Some(status) = self.try_wait()? {
                 return Ok(status);
             }
             if start.elapsed() >= limit {
-                let _ = self.child.kill();
-                let status = self.child.wait()?;
-                self.reaped = true;
-                return Ok(status);
+                let _ = lock(&self.child).kill();
+                return self.wait();
             }
             thread::sleep(Duration::from_millis(5));
         }
     }
 
-    /// Wait for exit (no timeout).
+    /// Wait for exit (no timeout). Polls, so a watchdog can kill the child
+    /// meanwhile.
     fn wait(&mut self) -> Result<ExitStatus> {
-        let status = self.child.wait()?;
-        self.reaped = true;
-        Ok(status)
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Build an `FfmpegFailed` error after the process has failed or is about
@@ -292,8 +348,9 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if !self.reaped {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let mut child = lock(&self.child);
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -321,8 +378,7 @@ where
         if cancel.is_cancelled() {
             return Err(Error::Cancelled); // guard kills and reaps
         }
-        if let Some(status) = guard.child.try_wait()? {
-            guard.reaped = true;
+        if let Some(status) = guard.try_wait()? {
             return guard.check(status, "ffmpeg");
         }
         thread::sleep(Duration::from_millis(10));
@@ -381,6 +437,7 @@ pub struct FfmpegWriter {
     guard: ChildGuard,
     width: u32,
     height: u32,
+    cancel: Option<CancelToken>,
 }
 
 impl FfmpegWriter {
@@ -448,12 +505,25 @@ impl FfmpegWriter {
             guard,
             width,
             height,
+            cancel: None,
         })
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 }
 
 impl VideoWriter for FfmpegWriter {
+    fn set_cancel(&mut self, cancel: &CancelToken) {
+        self.guard.watch(cancel);
+        self.cancel = Some(cancel.clone());
+    }
+
     fn write_frame(&mut self, frame: &GrayImage) -> Result<()> {
+        if self.cancelled() {
+            return Err(Error::Cancelled);
+        }
         if frame.dimensions() != (self.width, self.height) {
             return Err(Error::InvalidInput(format!(
                 "frame is {}x{}, expected {}x{}",
@@ -470,6 +540,9 @@ impl VideoWriter for FfmpegWriter {
             Ok(()) => Ok(()),
             Err(_) => {
                 self.stdin = None;
+                if self.cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 Err(self.guard.failure("ffmpeg stopped accepting frames"))
             }
         }
@@ -480,10 +553,16 @@ impl VideoWriter for FfmpegWriter {
             let flushed = stdin.flush();
             drop(stdin);
             if flushed.is_err() {
+                if self.cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 return Err(self.guard.failure("ffmpeg stopped accepting frames"));
             }
         }
         let status = self.guard.wait()?;
+        if self.cancelled() {
+            return Err(Error::Cancelled);
+        }
         self.guard.check(status, "ffmpeg")
     }
 }
@@ -575,6 +654,7 @@ pub struct FfmpegReader {
     guard: ChildGuard,
     frame_len: usize,
     done: bool,
+    cancel: Option<CancelToken>,
 }
 
 impl FfmpegReader {
@@ -602,10 +682,18 @@ impl FfmpegReader {
             guard,
             frame_len,
             done: false,
+            cancel: None,
         })
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+    }
+
     fn read_frame(&mut self) -> Result<Option<GrayImage>> {
+        if self.cancelled() {
+            return Err(Error::Cancelled);
+        }
         let mut buf = vec![0u8; self.frame_len];
         let mut got = 0;
         while got < buf.len() {
@@ -613,8 +701,17 @@ impl FfmpegReader {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    if self.cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    return Err(e.into());
+                }
             }
+        }
+        // A watchdog kill shows up as end of data; report it as cancellation.
+        if self.cancelled() {
+            return Err(Error::Cancelled);
         }
         if got == 0 {
             let status = self.guard.wait()?;
@@ -655,6 +752,11 @@ impl Iterator for FfmpegReader {
 }
 
 impl VideoReader for FfmpegReader {
+    fn set_cancel(&mut self, cancel: &CancelToken) {
+        self.guard.watch(cancel);
+        self.cancel = Some(cancel.clone());
+    }
+
     fn info(&self) -> &VideoInfo {
         &self.info
     }
@@ -906,5 +1008,125 @@ mod tests {
         let start = Instant::now();
         drop(r);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+}
+
+/// Cancellation while a real child process is blocked (fake ffmpeg scripts).
+#[cfg(all(test, unix))]
+mod cancel_tests {
+    use super::*;
+    use crate::video::testkit::{Behavior, FakeFfmpeg, cancel_when_started, run_bounded};
+
+    const LIMIT: Duration = Duration::from_secs(20);
+    const W: u32 = 64;
+    const H: u32 = 64;
+
+    #[test]
+    fn transcode_cancel_kills_and_reaps_the_child() {
+        let fake = FakeFfmpeg::new(Behavior::Hang, W, H);
+        let cfg = fake.config();
+        let cancel = CancelToken::new();
+        let r = run_bounded(
+            LIMIT,
+            Some(&fake),
+            || cancel_when_started(&fake, &cancel),
+            || {
+                transcode(
+                    &cfg,
+                    Path::new("in.mp4"),
+                    Path::new("out.mp4"),
+                    &[] as &[&str],
+                    &cancel,
+                )
+            },
+        );
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        fake.assert_reaped();
+    }
+
+    #[test]
+    fn writer_blocked_in_pipe_write_is_cancelled() {
+        let fake = FakeFfmpeg::new(Behavior::Hang, W, H);
+        let cfg = fake.config();
+        let cancel = CancelToken::new();
+        let r = run_bounded(
+            LIMIT,
+            Some(&fake),
+            || cancel_when_started(&fake, &cancel),
+            || -> Result<()> {
+                let mut w = FfmpegWriter::create(
+                    &cfg,
+                    Path::new("unused.mp4"),
+                    W,
+                    H,
+                    30,
+                    &X264Settings::default(),
+                )?;
+                w.set_cancel(&cancel);
+                let frame = GrayImage::new(W, H);
+                // The fake never reads, so the pipe buffer (>= 64 KiB, here
+                // 4 KiB frames) fills up and a write blocks.
+                for _ in 0..1_000_000 {
+                    w.write_frame(&frame)?;
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        fake.assert_reaped();
+    }
+
+    #[test]
+    fn writer_blocked_in_finish_wait_is_cancelled() {
+        let fake = FakeFfmpeg::new(Behavior::Hang, W, H);
+        let cfg = fake.config();
+        let cancel = CancelToken::new();
+        let r = run_bounded(
+            LIMIT,
+            Some(&fake),
+            || cancel_when_started(&fake, &cancel),
+            || -> Result<()> {
+                let mut w = FfmpegWriter::create(
+                    &cfg,
+                    Path::new("unused.mp4"),
+                    W,
+                    H,
+                    30,
+                    &X264Settings::default(),
+                )?;
+                w.set_cancel(&cancel);
+                // stdin closes, then the wait for the (never exiting) child.
+                Box::new(w).finish()
+            },
+        );
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        fake.assert_reaped();
+    }
+
+    #[test]
+    fn reader_blocked_in_pipe_read_is_cancelled() {
+        let frame_len = (W * H) as usize;
+        let fake = FakeFfmpeg::new(Behavior::OneFrameThenHang { frame_len }, W, H);
+        let cfg = fake.config();
+        let video = fake.dir.path().join("in.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        let cancel = CancelToken::new();
+        let r = run_bounded(
+            LIMIT,
+            Some(&fake),
+            || cancel_when_started(&fake, &cancel),
+            || -> Result<usize> {
+                let mut rd = FfmpegReader::open(&cfg, &video)?;
+                rd.set_cancel(&cancel);
+                let mut n = 0;
+                for f in rd {
+                    f?;
+                    n += 1;
+                }
+                Ok(n)
+            },
+        );
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        fake.assert_reaped();
     }
 }

@@ -132,11 +132,12 @@ impl Decoder {
     /// used for reporting.
     pub fn add_video_with(
         &mut self,
-        reader: Box<dyn VideoReader + Send>,
+        mut reader: Box<dyn VideoReader + Send>,
         path: &Path,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<AddVideoReport> {
+        reader.set_cancel(cancel);
         progress.event(Event::VideoStarted {
             index: None,
             path: path.to_path_buf(),

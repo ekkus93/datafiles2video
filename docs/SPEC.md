@@ -710,7 +710,12 @@ pub trait ProgressSink: Send + Sync { fn event(&self, e: Event); }
 
 `Event` implements serde, so a frontend can forward it as JSON (Tauri events,
 MCP progress notifications). A cancelled operation returns
-`Error::Cancelled` and removes partial output files.
+`Error::Cancelled` and removes partial output files. Cancellation is also
+honored while blocked on a video process: `VideoWriter` and `VideoReader`
+have a `set_cancel` hook, and the ffmpeg backends kill and reap their child
+as soon as the token fires, so a blocked pipe read, pipe write or process wait
+returns `Cancelled` without a second Ctrl-C. The token is checked before an
+output is published.
 
 ### 12.4 Errors
 

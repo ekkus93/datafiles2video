@@ -65,6 +65,7 @@ pub fn inspect_with(
     progress: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<InspectReport> {
+    reader.set_cancel(cancel);
     let qr = QrCodec::new(manifest_codec_params())?.with_expected_tiles(1);
     let info = reader.info().clone();
     progress.event(Event::StageStarted {

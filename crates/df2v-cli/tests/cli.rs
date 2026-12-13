@@ -453,3 +453,190 @@ fn qr_sweep_selects_candidate_the_old_layout_rejected() {
         "{err}"
     );
 }
+
+// ---- V1: cancellation exits 130 while a child process is blocked ----
+
+#[cfg(unix)]
+mod cancellation {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// Fake ffmpeg/ffprobe whose child announces its pid and then hangs
+    /// (never reading stdin, after emitting `frame_len` bytes of video).
+    struct Fake {
+        dir: PathBuf,
+        pidfile: PathBuf,
+    }
+
+    impl Fake {
+        fn new(name: &str, frame_len: usize) -> Fake {
+            let dir = scratch(name);
+            let pidfile = dir.join("child.pid");
+            let ffmpeg = format!(
+                "#!/bin/sh\ncase \"$2\" in -version) echo 'ffmpeg version 4.4.0 fake'; exit 0;; esac\n\
+                 echo $$ > '{}'\nhead -c {frame_len} /dev/zero\nexec sleep 600\n",
+                pidfile.display()
+            );
+            let probe = "#!/bin/sh\ncase \"$2\" in -version) echo 'ffprobe version 4.4.0 fake'; exit 0;; esac\n\
+                 echo '{\"streams\":[{\"width\":640,\"height\":640,\"avg_frame_rate\":\"30/1\",\"nb_frames\":\"1000\"}]}'\n";
+            for (n, t) in [("ffmpeg", ffmpeg.as_str()), ("ffprobe", probe)] {
+                let p = dir.join(n);
+                std::fs::write(&p, t).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // A concurrent fork may briefly hold a script open for writing
+            // ("text file busy"); wait until both tools can run.
+            for n in ["ffmpeg", "ffprobe"] {
+                let t = Instant::now();
+                while Command::new(dir.join(n))
+                    .args(["-hide_banner", "-version"])
+                    .output()
+                    .is_err()
+                {
+                    assert!(t.elapsed() < LIMIT, "{n} fixture cannot run");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Fake { dir, pidfile }
+        }
+
+        fn ffmpeg(&self) -> PathBuf {
+            self.dir.join("ffmpeg")
+        }
+
+        fn pid(&self) -> Option<u32> {
+            std::fs::read_to_string(&self.pidfile)
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        }
+
+        fn wait_started(&self) -> u32 {
+            let t = Instant::now();
+            while t.elapsed() < LIMIT {
+                if let Some(p) = self.pid() {
+                    return p;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("fake ffmpeg child never started");
+        }
+
+        fn alive(pid: u32) -> bool {
+            Path::new(&format!("/proc/{pid}")).exists()
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid()
+                && Fake::alive(pid)
+            {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            }
+        }
+    }
+
+    /// Send one SIGINT (the equivalent of a single Ctrl-C) once the fake
+    /// child runs; return the exit code and stderr. Kills `df2v` if it does
+    /// not exit in time.
+    fn interrupt_once(fake: &Fake, mut child: Child) -> (i32, String) {
+        let pid = fake.wait_started();
+        std::thread::sleep(Duration::from_millis(200));
+        let st = Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let t = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if t.elapsed() > LIMIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("df2v did not exit after one SIGINT");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+        let t = Instant::now();
+        while Fake::alive(pid) {
+            assert!(t.elapsed() < LIMIT, "fixture child {pid} not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (status.code().expect("exit code"), err)
+    }
+
+    fn spawn(args: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_df2v"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn df2v")
+    }
+
+    #[test]
+    fn encode_interrupted_exits_130_and_keeps_existing_video() {
+        let fake = Fake::new("cancel-encode", 0);
+        let input = fake.dir.join("sample.bin");
+        std::fs::write(&input, vec![7u8; 3000]).unwrap();
+        let out = fake.dir.join("videos");
+        std::fs::create_dir_all(&out).unwrap();
+        let dest = out.join("sample.df2v.mp4");
+        std::fs::write(&dest, b"old video bytes").unwrap();
+        let child = spawn(&[
+            "--ffmpeg",
+            s(&fake.ffmpeg()),
+            "encode",
+            s(&input),
+            "-o",
+            s(&out),
+            "--force",
+            "--codec",
+            "grid",
+            "--width",
+            "640",
+            "--height",
+            "640",
+        ]);
+        let (code, err) = interrupt_once(&fake, child);
+        assert_eq!(code, 130, "{err}");
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old video bytes");
+        let left: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["sample.df2v.mp4"], "partial files left behind");
+    }
+
+    #[test]
+    fn decode_interrupted_exits_130_and_writes_nothing() {
+        let fake = Fake::new("cancel-decode", 640 * 640);
+        let video = fake.dir.join("in.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        let out = fake.dir.join("decoded");
+        std::fs::create_dir_all(&out).unwrap();
+        let child = spawn(&[
+            "--ffmpeg",
+            s(&fake.ffmpeg()),
+            "decode",
+            s(&video),
+            "-o",
+            s(&out.join("restored.bin")),
+        ]);
+        let (code, err) = interrupt_once(&fake, child);
+        assert_eq!(code, 130, "{err}");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    }
+}

@@ -674,6 +674,7 @@ fn publish(stage: tempfile::TempPath, dest: &Path, force: bool) -> Result<()> {
 
 /// A video writer that shows each picture `repeat` times.
 struct Out<'a> {
+    cancel: &'a CancelToken,
     writer: Box<dyn VideoWriter>,
     repeat: u32,
     pictures: u64,
@@ -682,6 +683,7 @@ struct Out<'a> {
 
 impl Out<'_> {
     fn put(&mut self, pic: &GrayImage) -> Result<()> {
+        self.cancel.check()?;
         for _ in 0..self.repeat {
             self.writer.write_frame(pic)?;
         }
@@ -717,8 +719,11 @@ fn write_video(
 
     // Owned staging file; removed on drop unless published.
     let stage = stage_path(job.path)?;
+    let mut writer = factory(&stage, l)?;
+    writer.set_cancel(cancel);
     let mut out = Out {
-        writer: factory(&stage, l)?,
+        cancel,
+        writer,
         repeat: l.repeat,
         pictures: 0,
         manifest: job.manifest_pics,
@@ -791,6 +796,7 @@ fn write_video(
 
     out.manifest_run(lead_out)?;
     let pictures = out.pictures;
+    cancel.check()?;
     out.writer.finish()?;
     cancel.check()?;
     publish(stage, job.path, job.opts.force)?;
