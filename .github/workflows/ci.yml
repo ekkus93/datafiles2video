@@ -43,8 +43,6 @@ jobs:
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked -- --include-ignored
       - run: cargo test -p df2v-core --lib --locked --no-default-features --features rxing
-      # rqrr alone is a weaker reader: this one noisy-frame test fails with it on
-      # every toolchain (also stable), so it is skipped here. Not a version issue.
-      - run: cargo test -p df2v-core --lib --locked --no-default-features --features rqrr -- --skip corrupted_frames_are_rejected_or_repaired
+      - run: cargo test -p df2v-core --lib --locked --no-default-features --features rqrr
       # Neither reader must stay a deliberate compile error.
       - run: "cargo check -p df2v-core --locked --no-default-features 2>&1 | grep -q 'needs at least one QR reader'"
